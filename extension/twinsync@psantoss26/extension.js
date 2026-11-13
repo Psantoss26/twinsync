@@ -37,6 +37,33 @@ function hace(iso) {
 
 const nombre = id => id.split(':').slice(1).join(':');
 
+const RAIZ_EXT = '.local/share/gnome-shell/extensions/';
+
+// Agrupa los cambios para que el menú sea legible: una extensión o una carpeta
+// profunda con cientos de archivos cuenta como una sola línea.
+function agruparCambios(c) {
+    const grupos = new Map();
+    const sumar = clave => grupos.set(clave, (grupos.get(clave) ?? 0) + 1);
+    for (const rel of c?.archivos ?? []) {
+        const partes = rel.split('/');
+        if (rel.startsWith(RAIZ_EXT))
+            sumar(`Extensión ${partes[4]}`);
+        else if (partes.length > 3)
+            sumar(`Archivos en ~/${partes.slice(0, 3).join('/')}`);
+        else
+            sumar(`Archivo ~/${rel}`);
+    }
+    for (const k of c?.ajustes ?? []) {
+        const seccion = k.slice(0, k.lastIndexOf('/')).replace(/^\/org\/gnome\//, '');
+        sumar(`Ajustes de ${seccion || '/'}`);
+    }
+    if (c?.programa)
+        sumar('Actualización de TwinSync');
+    return [...grupos.entries()].map(([texto, n]) => n > 1 ? `${texto} (${n})` : texto);
+}
+
+const totalCambios = c => (c?.archivos?.length ?? 0) + (c?.ajustes?.length ?? 0) + (c?.programa ? 1 : 0);
+
 class Indicador {
     constructor(ext) {
         this._ext = ext;
@@ -91,6 +118,8 @@ class Indicador {
         const porInstalar = [...(p.fuentes ?? []), ...(p.instalar ?? [])];
         const porQuitar = p.quitar ?? [];
         const sueltos = p.sueltos ?? [];
+        const secundario = e.rol === 'secundario';
+        const cambios = secundario ? totalCambios(e.cambios) : 0;
         // Solo si las extensiones llegaron después de arrancar esta sesión de GNOME.
         const reinicio = Boolean(e.reinicio_sesion) && Date.parse(e.reinicio_sesion) > SHELL_INICIO;
 
@@ -99,7 +128,7 @@ class Indicador {
             icono = 'content-loading-symbolic';
         else if (e.resultado === 'error')
             icono = 'dialog-warning-symbolic';
-        else if (porInstalar.length || porQuitar.length || reinicio)
+        else if (cambios || porInstalar.length || porQuitar.length || reinicio)
             icono = 'software-update-available-symbolic';
         this._icono.icon_name = icono;
 
@@ -120,7 +149,9 @@ class Indicador {
             linea = `Sin conexión con el NAS (${hace(e.ultima_sync)})`;
         else if (e.resultado === 'error')
             linea = `Error: ${e.mensaje}`;
-        else if (e.rol === 'secundario')
+        else if (secundario && cambios)
+            linea = `${cambios} cambios del sobremesa sin aplicar`;
+        else if (secundario)
             linea = `Al día con la captura ${hace(e.instantanea?.creado)}`;
         else
             linea = `Publicado ${hace(e.instantanea?.creado)} · comprobado ${hace(e.ultima_sync)}`;
@@ -129,10 +160,27 @@ class Indicador {
         menu.addMenuItem(estado);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
+        if (cambios) {
+            const grupos = agruparCambios(e.cambios);
+            const sub = new PopupMenu.PopupSubMenuMenuItem(`Ver cambios (${cambios})`);
+            for (const g of grupos.slice(0, 25))
+                sub.menu.addMenuItem(new PopupMenu.PopupMenuItem(g, {reactive: false}));
+            if (grupos.length > 25)
+                sub.menu.addMenuItem(new PopupMenu.PopupMenuItem(`… y ${grupos.length - 25} grupos más`, {reactive: false}));
+            menu.addMenuItem(sub);
+
+            const aplicar = new PopupMenu.PopupMenuItem('Aplicar cambios');
+            aplicar.label.add_style_class_name('gemelo-titulo');
+            aplicar.setSensitive(!this._ocupado);
+            aplicar.connect('activate', () => this._lanzar(['aplicar'], 'Aplicando cambios'));
+            menu.addMenuItem(aplicar);
+        }
+
         const sinc = new PopupMenu.PopupMenuItem(
-            e.rol === 'secundario' ? 'Sincronizar ahora' : 'Publicar cambios ahora');
+            secundario ? 'Buscar cambios ahora' : 'Publicar cambios ahora');
         sinc.setSensitive(!this._ocupado);
-        sinc.connect('activate', () => this._lanzar(['sincronizar'], 'Sincronizando'));
+        sinc.connect('activate', () => this._lanzar(['sincronizar'],
+            secundario ? 'Buscando cambios' : 'Publicando'));
         menu.addMenuItem(sinc);
 
         if (porInstalar.length) {

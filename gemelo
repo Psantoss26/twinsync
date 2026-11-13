@@ -58,6 +58,11 @@ DEFECTO: dict = {
         ],
     },
     "dconf": {
+        # Listas de orden en las que cada equipo puede tener elementos propios: manda el
+        # orden del principal y lo que solo existe aquí se conserva en su sitio.
+        "listas_orden": [
+            "/org/gnome/shell/extensions/top-bar-organizer/*-box-order",
+        ],
         "excluir": [
             "/org/gnome/desktop/peripherals/*",
             "/org/gnome/settings-daemon/plugins/power/*",
@@ -78,6 +83,7 @@ DEFECTO: dict = {
             "*/width", "*/height", "*-timestamp", "*/launch-count", "*/launch-time",
             "/org/gnome/deja-dup/*",
             "/org/gnome/shell/extensions/astra-monitor/storage-main",
+            "/org/gnome/shell/app-picker-layout",
         ],
     },
     "grub": {
@@ -916,7 +922,19 @@ def aplicar_archivos(man: dict, carpeta: Path, copias: Path, simular: bool) -> t
     return cambiados, extension_nueva
 
 
-def dconf_para_aplicar(cfg, man: dict, carpeta: Path) -> str:
+def fusionar_orden(principal: list[str], local: list[str]) -> list[str]:
+    """Orden del principal; cada elemento que solo está aquí se coloca justo detrás del
+    elemento común que tenía delante en este equipo."""
+    res = list(principal)
+    for i, x in enumerate(local):
+        if x in res:
+            continue
+        previo = next((local[j] for j in range(i - 1, -1, -1) if local[j] in res), None)
+        res.insert(res.index(previo) + 1 if previo else 0, x)
+    return res
+
+
+def dconf_para_aplicar(cfg, man: dict, carpeta: Path, actuales: dict[str, str] | None = None) -> str:
     texto = (carpeta / "dconf.ini").read_text()
     if man["home"] != str(HOME):
         texto = texto.replace(man["home"], str(HOME))
@@ -926,6 +944,13 @@ def dconf_para_aplicar(cfg, man: dict, carpeta: Path) -> str:
         favoritos = mapear_favoritos(lista_gvariant(claves[CLAVE_FAVORITOS]), man["favoritos"],
                                      apps_escritorio())
         claves[CLAVE_FAVORITOS] = gvariant_lista(favoritos)
+    patrones = cfg["dconf"].get("listas_orden", [])
+    if patrones and any(coincide(k, patrones) for k in claves):
+        if actuales is None:
+            actuales = parsear_dconf(ejecutar(["dconf", "dump", "/"]).stdout)
+        for k in [k for k in claves if coincide(k, patrones) and k in actuales]:
+            claves[k] = gvariant_lista(fusionar_orden(lista_gvariant(claves[k]),
+                                                      lista_gvariant(actuales[k])))
     return generar_dconf(claves)
 
 
@@ -944,71 +969,114 @@ def actualizar_programa(man: dict, carpeta: Path, simular: bool) -> bool:
     return bool(cambios)
 
 
-def aplicar(cfg, *, forzar=False, simular=False, auto=False) -> None:
-    if cfg["rol"] == "principal" and not (simular or forzar):
-        raise ErrorGemelo("este equipo es el principal: aplicar solo en el secundario "
-                          "(usa `gemelo diferencias` para ver qué cambiaría)")
-    est = leer_json(ESTADO)
-    man, carpeta, nueva = descargar(cfg, forzar=forzar or simular)
-    debe_aplicar = nueva or est.get("aplicado_hash") != man["hash"] or forzar
-    inst = instalados()
+def calcular_cambios(cfg, man: dict, carpeta: Path) -> dict:
+    """Qué cambiaría al aplicar la instantánea, sin tocar nada."""
+    archivos, ext_nueva = aplicar_archivos(man, carpeta, ESTADO_DIR / "no-usado", simular=True)
+    actuales = parsear_dconf(ejecutar(["dconf", "dump", "/"]).stdout)
+    nuevas = parsear_dconf(dconf_para_aplicar(cfg, man, carpeta, actuales))
+    ajustes = sorted(k for k, v in nuevas.items() if actuales.get(k) != v)
+    return {"hash": man["hash"], "archivos": archivos, "ajustes": ajustes,
+            "programa": actualizar_programa(man, carpeta, simular=True),
+            "extension_nueva": ext_nueva}
 
+
+def total_cambios(c: dict | None) -> int:
+    if not c:
+        return 0
+    return len(c.get("archivos", [])) + len(c.get("ajustes", [])) + int(bool(c.get("programa")))
+
+
+def mostrar_cambios(c: dict, titulo: str) -> None:
+    if not total_cambios(c):
+        registrar("La configuración ya está al día.")
+        return
+    registrar(f"{titulo}: {len(c['archivos'])} archivos y {len(c['ajustes'])} ajustes de GNOME"
+              + (" (y la actualización de TwinSync)" if c.get("programa") else ""))
+    for rel in c["archivos"][:40]:
+        registrar(f"  archivo  {rel}")
+    if len(c["archivos"]) > 40:
+        registrar(f"  … y {len(c['archivos']) - 40} archivos más")
+    for k in c["ajustes"][:40]:
+        registrar(f"  ajuste   {k}")
+    if len(c["ajustes"]) > 40:
+        registrar(f"  … y {len(c['ajustes']) - 40} ajustes más")
+
+
+def _avisar_codename(man: dict) -> None:
     if man.get("codename") != codename():
         registrar(f"  ! el principal usa Ubuntu «{man.get('codename')}» y este «{codename()}»: "
                   "no se copian repositorios apt")
 
-    if debe_aplicar or simular:
-        copias = ESTADO_DIR / "copias" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        cambiados, ext_nueva = aplicar_archivos(man, carpeta, copias, simular)
-        dconf = dconf_para_aplicar(cfg, man, carpeta)
-        actual = ejecutar(["dconf", "dump", "/"]).stdout
-        claves_nuevas, claves_actuales = parsear_dconf(dconf), parsear_dconf(actual)
-        dconf_cambios = sorted(k for k, v in claves_nuevas.items() if claves_actuales.get(k) != v)
-        prog = actualizar_programa(man, carpeta, simular)
 
-        verbo = "Cambiarían" if simular else "Actualizados"
-        registrar(f"{verbo} {len(cambiados)} archivos y {len(dconf_cambios)} ajustes de GNOME"
-                  + (" (y el propio gemelo)" if prog else ""))
-        for rel in cambiados[:40]:
-            registrar(f"  archivo  {rel}")
-        if len(cambiados) > 40:
-            registrar(f"  … y {len(cambiados) - 40} archivos más")
-        for k in dconf_cambios[:40]:
-            registrar(f"  ajuste   {k}")
-        if len(dconf_cambios) > 40:
-            registrar(f"  … y {len(dconf_cambios) - 40} ajustes más")
-
-        if not simular:
-            if dconf_cambios:
-                copias.mkdir(parents=True, exist_ok=True)
-                (copias / "dconf-antes.ini").write_text(actual)
-                ejecutar(["dconf", "load", "/"], entrada=dconf)
-            est = actualizar_estado(
-                aplicado_hash=man["hash"],
-                reinicio_sesion=ahora() if ext_nueva else est.get("reinicio_sesion"),
-                ultimos_cambios={"archivos": len(cambiados), "dconf": len(dconf_cambios),
-                                 "copia": str(copias) if copias.exists() else None},
-            )
-    else:
-        registrar("La configuración ya está al día.")
-
-    pend = calcular_pendientes(cfg, man, carpeta, est, inst)
-    mostrar_pendientes(pend, simular)
-    if simular:
+def comprobar(cfg, *, auto=False, guardar=True) -> None:
+    """Descarga la instantánea si es nueva y calcula lo pendiente. Nunca aplica nada:
+    los cambios se aplican solo con `gemelo aplicar` (o desde la extensión)."""
+    est = leer_json(ESTADO)
+    man, carpeta, _ = descargar(cfg)
+    _avisar_codename(man)
+    cambios = calcular_cambios(cfg, man, carpeta)
+    pend = calcular_pendientes(cfg, man, carpeta, est, instalados())
+    mostrar_cambios(cambios, "Pendientes de aplicar")
+    mostrar_pendientes(pend, simular=not guardar)
+    if not guardar:
         return
-    previos = set(est.get("pendientes", {}).get("instalar", [])) | set(
-        est.get("pendientes", {}).get("quitar", []))
-    actualizar_estado(rol=cfg["rol"], ultima_sync=ahora(), resultado="ok", mensaje="al día",
-                      pendientes=pend, apps_aplicadas=sorted(ids_apps(man["apps"])),
-                      instantanea={"hash": man["hash"], "creado": man["creado"],
-                                   "host": man["host"]})
-    nuevos = (set(pend["instalar"]) | set(pend["quitar"])) - previos
-    if auto and nuevos and existe_comando("notify-send"):
-        n_i, n_q = len(pend["instalar"]) + len(pend["fuentes"]), len(pend["quitar"])
-        partes = [f"{n_i} apps por instalar"] if n_i else []
-        partes += [f"{n_q} desinstaladas en el principal"] if n_q else []
-        ejecutar(["notify-send", "-i", "emblem-synchronizing-symbolic", "-a", "Gemelo",
-                  "Cambios de apps del sobremesa", ", ".join(partes)], comprobar=False)
+    n = total_cambios(cambios)
+    n_apps = len(pend["instalar"]) + len(pend["fuentes"]) + len(pend["quitar"])
+    if total_cambios(cambios) and guardar:
+        registrar("  → `gemelo aplicar` para aplicarlos")
+    est = actualizar_estado(
+        rol=cfg["rol"], ultima_sync=ahora(), resultado="ok",
+        mensaje="cambios pendientes" if n or n_apps else "al día",
+        cambios=cambios, pendientes=pend,
+        instantanea={"hash": man["hash"], "creado": man["creado"], "host": man["host"]})
+    if auto and (n or n_apps) and est.get("notificado_hash") != man["hash"]:
+        partes = [f"{n} cambios de configuración"] if n else []
+        partes += [f"{n_apps} apps"] if n_apps else []
+        if existe_comando("notify-send"):
+            ejecutar(["notify-send", "-i", "emblem-synchronizing-symbolic", "-a", "TwinSync",
+                      "Hay cambios del sobremesa",
+                      " y ".join(partes) + ". Revísalos y aplícalos desde TwinSync."],
+                     comprobar=False)
+        actualizar_estado(notificado_hash=man["hash"])
+
+
+def aplicar(cfg, *, forzar=False, simular=False) -> None:
+    if simular:
+        comprobar(cfg, guardar=False)
+        return
+    if cfg["rol"] == "principal" and not forzar:
+        raise ErrorGemelo("este equipo es el principal: aplicar solo en el secundario "
+                          "(usa `gemelo diferencias` para ver qué cambiaría)")
+    est = leer_json(ESTADO)
+    man, carpeta, _ = descargar(cfg, forzar=forzar)
+    _avisar_codename(man)
+    copias = ESTADO_DIR / "copias" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    cambiados, ext_nueva = aplicar_archivos(man, carpeta, copias, simular=False)
+    actual = ejecutar(["dconf", "dump", "/"]).stdout
+    actuales = parsear_dconf(actual)
+    dconf = dconf_para_aplicar(cfg, man, carpeta, actuales)
+    nuevas = parsear_dconf(dconf)
+    ajustes = sorted(k for k, v in nuevas.items() if actuales.get(k) != v)
+    if ajustes:
+        copias.mkdir(parents=True, exist_ok=True)
+        (copias / "dconf-antes.ini").write_text(actual)
+        ejecutar(["dconf", "load", "/"], entrada=dconf)
+    prog = actualizar_programa(man, carpeta, simular=False)
+    mostrar_cambios({"archivos": cambiados, "ajustes": ajustes, "programa": prog}, "Aplicados")
+
+    pend = calcular_pendientes(cfg, man, carpeta, est, instalados())
+    mostrar_pendientes(pend, simular=False)
+    actualizar_estado(
+        rol=cfg["rol"], ultima_sync=ahora(), resultado="ok",
+        mensaje="al día" if not (pend["instalar"] or pend["fuentes"] or pend["quitar"]) else "apps pendientes",
+        aplicado_hash=man["hash"], pendientes=pend,
+        cambios={"hash": man["hash"], "archivos": [], "ajustes": [], "programa": False,
+                 "extension_nueva": False},
+        apps_aplicadas=sorted(ids_apps(man["apps"])),
+        reinicio_sesion=ahora() if ext_nueva else est.get("reinicio_sesion"),
+        ultimos_cambios={"archivos": len(cambiados), "dconf": len(ajustes),
+                         "copia": str(copias) if copias.exists() else None},
+        instantanea={"hash": man["hash"], "creado": man["creado"], "host": man["host"]})
 
 
 def mostrar_pendientes(pend: dict, simular: bool) -> None:
@@ -1218,6 +1286,8 @@ def mostrar_estado(cfg, como_json: bool) -> None:
           f"({est.get('resultado', '-')}: {est.get('mensaje', '')})")
     if inst := est.get("instantanea"):
         print(f"Instantánea: {inst['creado']} desde {inst['host']}")
+    if cfg["rol"] == "secundario" and est.get("cambios"):
+        mostrar_cambios(est["cambios"], "Pendientes de aplicar")
     pend = est.get("pendientes")
     if pend:
         mostrar_pendientes(pend, simular=False)
@@ -1230,13 +1300,13 @@ def sincronizar(cfg, auto: bool) -> None:
     if cfg["rol"] == "principal":
         capturar(cfg)
     else:
-        aplicar(cfg, auto=auto)
+        comprobar(cfg, auto=auto)
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="gemelo", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="orden", required=True)
-    p = sub.add_parser("sincronizar", help="captura (principal) o aplica (secundario)")
+    p = sub.add_parser("sincronizar", help="publica (principal) o busca cambios sin aplicarlos (secundario)")
     p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     p = sub.add_parser("capturar", help="publica el estado de este equipo en el NAS")
     p.add_argument("--forzar", action="store_true")
@@ -1280,7 +1350,7 @@ def main(argv=None) -> int:
             elif a.orden == "aplicar":
                 aplicar(cfg, forzar=a.forzar, simular=a.simular)
             elif a.orden == "diferencias":
-                aplicar(cfg, simular=True)
+                comprobar(cfg, guardar=False)
             elif a.orden == "instalar":
                 instalar(cfg, a.nombres or None)
             elif a.orden == "quitar":

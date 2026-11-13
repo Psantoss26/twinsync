@@ -1,5 +1,5 @@
 [Unit]
-Description=Gemelo: sincroniza configuración y apps entre el sobremesa y el portátil
+Description=TwinSync: publica (principal) o busca cambios sin aplicarlos (secundario)
 After=network-online.target graphical-session.target
 
 [Service]

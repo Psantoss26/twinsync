@@ -201,5 +201,21 @@ class Grub(unittest.TestCase):
         self.assertEqual(g.calcular_pendientes(cfg, man, Path("/x"), {}, inst, {})["fuentes"], [])
 
 
+class Orden(unittest.TestCase):
+    def test_manda_el_principal_y_conserva_lo_propio(self):
+        principal = ["gemelo", "cursor", "clip", "quick"]
+        local = ["twinsync", "anchor", "gemelo", "cursor", "bateria", "clip", "quick"]
+        self.assertEqual(g.fusionar_orden(principal, local),
+                         ["twinsync", "anchor", "gemelo", "cursor", "bateria", "clip", "quick"])
+
+    def test_sin_cambios_si_el_orden_comun_coincide(self):
+        local = ["a", "x", "b", "c"]
+        self.assertEqual(g.fusionar_orden(["a", "b", "c"], local), local)
+
+    def test_reordena_lo_comun(self):
+        self.assertEqual(g.fusionar_orden(["c", "a", "b"], ["a", "x", "b", "c"]),
+                         ["c", "a", "x", "b"])
+
+
 if __name__ == "__main__":
     unittest.main()

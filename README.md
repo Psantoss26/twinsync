@@ -3,9 +3,11 @@
 Keeps an Ubuntu **laptop as a copy of your main desktop**: same apps, same GNOME settings, same app configuration, same boot menu look. The desktop is the **main** machine and publishes a snapshot to a NAS; the laptop is the **secondary** and picks it up whenever it is on — at home or away over Tailscale — even if the desktop is off.
 
 ```
-desktop ──gemelo capturar──▶ NAS (snapshot over SSH) ◀──gemelo aplicar── laptop
-           (hourly, only if something changed)          (at login and hourly)
+desktop ──gemelo capturar──▶ NAS (snapshot over SSH) ◀──gemelo sincronizar── laptop
+           (hourly, only if something changed)       (checks at login and hourly)
 ```
+
+**Nothing is applied on the laptop behind your back.** It only checks for changes and notifies you; the TwinSync top-bar menu lists them (grouped: files, extensions, GNOME settings, apps) and you apply them with **Aplicar cambios**, or `gemelo aplicar`.
 
 The command-line tool is called `gemelo`; its messages are in Spanish.
 
@@ -15,8 +17,8 @@ The command-line tool is called `gemelo`; its messages are in Spanish.
 |---|---|
 | Manually installed apt packages, third-party apt repos and their keys | installed with `gemelo instalar` (asks for your password) |
 | Snaps (with channel and `--classic`) and flatpaks | same as apt |
-| GNOME settings (dconf): dock, shortcuts, theme, wallpaper, enabled extensions and their options | applied automatically |
-| Dotfiles, oh-my-zsh, VS Code / Cursor settings, GTK, autostart, installed extensions, fonts, icons, themes, launchers, Nautilus scripts, wallpaper | applied automatically |
+| GNOME settings (dconf): dock, shortcuts, theme, wallpaper, enabled extensions and their options | applied when you choose *Aplicar cambios* |
+| Dotfiles, oh-my-zsh, VS Code / Cursor settings, GTK, autostart, installed extensions, fonts, icons, themes, launchers, Nautilus scripts, wallpaper | applied when you choose *Aplicar cambios* |
 | GRUB look: theme, resolution, menu style and timeout (never kernel options) | written to `/etc/default/grub.d/90-gemelo-tema.cfg` by `gemelo instalar` |
 
 **Smart about differences between machines**
@@ -48,20 +50,21 @@ ssh <nas-host> 'cat /volume4/PC-Linux/gemelo/programa.tar.gz' | tar xz -C /tmp &
 gemelo diferencias && gemelo aplicar && gemelo instalar
 ```
 
-On the laptop the program lives in `~/.local/share/gemelo/programa` and updates itself with every snapshot. New extensions load after logging out and back in (required on Wayland).
+On the laptop the program lives in `~/.local/share/gemelo/programa` and updates itself when you apply changes. New extensions load after logging out and back in (required on Wayland).
 
 ## Usage
 
 | Command | What it does |
 |---|---|
-| `gemelo sincronizar` | captures (main) or applies (secondary); what the systemd timer runs |
+| `gemelo sincronizar` | main: publishes a snapshot · secondary: checks for changes, never applies; what the systemd timer runs |
 | `gemelo diferencias` | shows what applying would change, without touching anything |
+| `gemelo aplicar` | applies the pending configuration changes (files, GNOME settings, TwinSync update) |
 | `gemelo instalar [apt:x snap:y]` | installs pending apps, repos and the GRUB theme |
 | `gemelo quitar --todo` / `gemelo ignorar --todo` | resolves uninstalls coming from the main machine |
 | `gemelo estado` | summary; `--json` for scripts |
 | `gemelo capturar --simular` | what would be captured, without uploading |
 
-The **TwinSync** top-bar indicator (`twinsync@psantoss26`) shows the status and gives access to sync, install and uninstall review. Log: `~/.local/state/gemelo/registro.log`.
+The **TwinSync** top-bar indicator (`twinsync@psantoss26`) shows the status and lists pending changes and gives access to apply them, check now, install apps and review uninstalls. Log: `~/.local/state/gemelo/registro.log`.
 
 ## Configuration
 
