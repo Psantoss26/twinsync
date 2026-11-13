@@ -60,6 +60,9 @@ DEFECTO: dict = {
     "dconf": {
         # Listas de orden en las que cada equipo puede tener elementos propios: manda el
         # orden del principal y lo que solo existe aquí se conserva en su sitio.
+        # Carpetas de ajustes que se copian como espejo: lo que ya no existe en el
+        # principal también se borra aquí (p. ej. carpetas de apps eliminadas).
+        "espejo": ["/org/gnome/desktop/app-folders/*"],
         "listas_orden": [
             "/org/gnome/shell/extensions/top-bar-organizer/*-box-order",
         ],
@@ -95,7 +98,6 @@ DEFECTO: dict = {
             "/org/gnome/shell/extensions/astra-monitor/sensors-header-tooltip-sensor*",
             "/org/gnome/shell/extensions/astra-monitor/gpu-main",
             "/org/gnome/shell/extensions/Bluetooth-Battery-Meter/device-list",
-            "/org/gnome/shell/app-picker-layout",
         ],
     },
     "grub": {
@@ -357,6 +359,56 @@ DIRS_APPS = [
     Path("/var/lib/snapd/desktop/applications"),
 ]
 CLAVE_FAVORITOS = "/org/gnome/shell/favorite-apps"
+CLAVE_CUADRICULA = "/org/gnome/shell/app-picker-layout"
+CLAVE_CARPETAS = "/org/gnome/desktop/app-folders/folder-children"
+
+
+def leer_cuadricula(valor: str) -> list[list[str]]:
+    """app-picker-layout (aa{sv}) → páginas con los ids en orden de posición."""
+    from gi.repository import GLib
+    try:
+        paginas = GLib.Variant.parse(None, valor.strip(), None, None).unpack()
+    except Exception:
+        return []
+    return [[i for i, _ in sorted(pag.items(), key=lambda kv: kv[1].get("position", 0))]
+            for pag in paginas]
+
+
+def escribir_cuadricula(paginas: list[list[str]]) -> str:
+    from gi.repository import GLib
+    datos = [{i: GLib.Variant("a{sv}", {"position": GLib.Variant("i", n)})
+              for n, i in enumerate(pag)} for pag in paginas if pag]
+    return GLib.Variant("aa{sv}", datos).print_(False)
+
+
+def mapear_cuadricula(paginas: list[list[str]], info: dict[str, dict], locales: dict[str, dict],
+                      carpetas: set[str], en_carpetas: set[str],
+                      actual: list[list[str]]) -> list[list[str]]:
+    """Orden de la cuadrícula del principal con los lanzadores de este equipo. Se quitan
+    las apps que aquí no existen; las que solo hay aquí se añaden al final."""
+    res, vistos = [], set()
+    for pag in paginas:
+        nueva = []
+        for i in mapear_favoritos(pag, info, locales):
+            if i in vistos or i in en_carpetas or not (i in carpetas or locales.get(i, {}).get("usable")):
+                continue
+            nueva.append(i)
+            vistos.add(i)
+        res.append(nueva)
+    res = [pag for pag in res if pag] or [[]]
+    for pag in actual:
+        for i in pag:
+            if i not in vistos and i not in en_carpetas and (i in carpetas or locales.get(i, {}).get("usable")):
+                res[-1].append(i)
+                vistos.add(i)
+    return res
+
+
+def claves_a_borrar(cfg, nuevas: dict[str, str], actuales: dict[str, str]) -> list[str]:
+    """Claves de las carpetas espejo que hay aquí pero ya no en el principal."""
+    espejo, excluir = cfg["dconf"].get("espejo", []), cfg["dconf"]["excluir"]
+    return sorted(k for k in actuales if k not in nuevas and coincide(k, espejo)
+                  and not coincide(k, excluir))
 
 
 def _ejecutable_existe(orden: str) -> bool:
@@ -704,6 +756,9 @@ def preparar_instantanea(cfg) -> tuple[dict, dict[str, Path], str]:
         "nombres": nombres_de_apps(apps, escritorio),
         "favoritos": {i: {"nombre": escritorio[i]["nombre"], "wmclass": escritorio[i]["wmclass"]}
                       for i in favoritos if i in escritorio},
+        "cuadricula": {i: {"nombre": escritorio[i]["nombre"], "wmclass": escritorio[i]["wmclass"]}
+                       for pag in leer_cuadricula(parsear_dconf(dconf).get(CLAVE_CUADRICULA, "[]"))
+                       for i in pag if i in escritorio},
         "fuentes": man_fuentes,
         "llaves": man_llaves,
         "dconf_sha": sha_bytes(dconf.encode()),
@@ -997,6 +1052,24 @@ def dconf_para_aplicar(cfg, man: dict, carpeta: Path, actuales: dict[str, str] |
         favoritos = mapear_favoritos(lista_gvariant(claves[CLAVE_FAVORITOS]), man["favoritos"],
                                      apps_escritorio())
         claves[CLAVE_FAVORITOS] = gvariant_lista(favoritos)
+    if CLAVE_CUADRICULA in claves and "cuadricula" in man:
+        if actuales is None:
+            actuales = parsear_dconf(ejecutar(["dconf", "dump", "/"]).stdout)
+        # Carpetas: las de folder-children y cualquier otra que tenga ajustes propios
+        # (GNOME enseña también las que están en la cuadrícula con su sección).
+        pref = "/org/gnome/desktop/app-folders/folders/"
+        carpetas = set(lista_gvariant(claves.get(CLAVE_CARPETAS, "[]"))) | {
+            k[len(pref):].split("/")[0] for k in claves if k.startswith(pref)}
+        en_carpetas = {a for c in carpetas for a in lista_gvariant(
+            claves.get(f"/org/gnome/desktop/app-folders/folders/{c}/apps", "[]"))}
+        locales = apps_escritorio()
+        cuadricula = mapear_cuadricula(leer_cuadricula(claves[CLAVE_CUADRICULA]), man["cuadricula"],
+                                       locales, carpetas, en_carpetas,
+                                       leer_cuadricula(actuales.get(CLAVE_CUADRICULA, "[]")))
+        if cuadricula == leer_cuadricula(actuales.get(CLAVE_CUADRICULA, "[]")):
+            claves[CLAVE_CUADRICULA] = actuales[CLAVE_CUADRICULA]
+        else:
+            claves[CLAVE_CUADRICULA] = escribir_cuadricula(cuadricula)
     patrones = cfg["dconf"].get("listas_orden", [])
     json_locales = cfg["dconf"].get("json_locales", {})
     if any(coincide(k, patrones) or k in json_locales for k in claves):
@@ -1031,7 +1104,8 @@ def calcular_cambios(cfg, man: dict, carpeta: Path) -> dict:
     archivos, ext_nueva = aplicar_archivos(man, carpeta, ESTADO_DIR / "no-usado", simular=True)
     actuales = parsear_dconf(ejecutar(["dconf", "dump", "/"]).stdout)
     nuevas = parsear_dconf(dconf_para_aplicar(cfg, man, carpeta, actuales))
-    ajustes = sorted(k for k, v in nuevas.items() if actuales.get(k) != v)
+    ajustes = sorted([k for k, v in nuevas.items() if actuales.get(k) != v]
+                     + claves_a_borrar(cfg, nuevas, actuales))
     return {"hash": man["hash"], "archivos": archivos, "ajustes": ajustes,
             "valores": valores_cambiados(ajustes, actuales, nuevas),
             "programa": actualizar_programa(man, carpeta, simular=True),
@@ -1153,11 +1227,14 @@ def aplicar(cfg, *, forzar=False, simular=False) -> None:
     actuales = parsear_dconf(actual)
     dconf = dconf_para_aplicar(cfg, man, carpeta, actuales)
     nuevas = parsear_dconf(dconf)
-    ajustes = sorted(k for k, v in nuevas.items() if actuales.get(k) != v)
+    borrar = claves_a_borrar(cfg, nuevas, actuales)
+    ajustes = sorted([k for k, v in nuevas.items() if actuales.get(k) != v] + borrar)
     if ajustes:
         copias.mkdir(parents=True, exist_ok=True)
         (copias / "dconf-antes.ini").write_text(actual)
         ejecutar(["dconf", "load", "/"], entrada=dconf)
+        for k in borrar:
+            ejecutar(["dconf", "reset", k], comprobar=False)
     prog = actualizar_programa(man, carpeta, simular=False)
     mostrar_cambios({"archivos": cambiados, "ajustes": ajustes, "programa": prog}, "Aplicados")
 

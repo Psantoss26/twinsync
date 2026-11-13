@@ -269,5 +269,31 @@ class Publicados(unittest.TestCase):
                 g.PUBLICADO = viejo
 
 
+class Cuadricula(unittest.TestCase):
+    def app(self, nombre, usable=True):
+        return {"nombre": nombre, "wmclass": "", "ruta": "/x", "usable": usable}
+
+    def test_ida_y_vuelta(self):
+        paginas = [["a.desktop", "Utilities"], ["b.desktop"]]
+        self.assertEqual(g.leer_cuadricula(g.escribir_cuadricula(paginas)), paginas)
+
+    def test_traduce_quita_lo_ausente_y_anade_lo_propio(self):
+        info = {"md.obsidian.Obsidian.desktop": {"nombre": "Obsidian", "wmclass": ""}}
+        locales = {"obsidian.desktop": self.app("Obsidian"), "vlc.desktop": self.app("VLC"),
+                   "solo-aqui.desktop": self.app("Solo aquí"), "en-carpeta.desktop": self.app("X")}
+        principal = [["vlc.desktop", "md.obsidian.Obsidian.desktop", "nvidia.desktop", "Utilities"]]
+        actual = [["solo-aqui.desktop", "en-carpeta.desktop", "vlc.desktop"]]
+        res = g.mapear_cuadricula(principal, info, locales, {"Utilities"}, {"en-carpeta.desktop"}, actual)
+        self.assertEqual(res, [["vlc.desktop", "obsidian.desktop", "Utilities", "solo-aqui.desktop"]])
+
+    def test_borra_carpetas_que_ya_no_existen(self):
+        nuevas = {"/org/gnome/desktop/app-folders/folder-children": "['A']",
+                  "/org/gnome/desktop/app-folders/folders/A/name": "'A'"}
+        actuales = dict(nuevas, **{"/org/gnome/desktop/app-folders/folders/B/name": "'Oficina'",
+                                   "/org/gnome/desktop/interface/otra": "1"})
+        self.assertEqual(g.claves_a_borrar(g.DEFECTO, nuevas, actuales),
+                         ["/org/gnome/desktop/app-folders/folders/B/name"])
+
+
 if __name__ == "__main__":
     unittest.main()
