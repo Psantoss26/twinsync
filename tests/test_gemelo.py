@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -215,6 +216,33 @@ class Orden(unittest.TestCase):
     def test_reordena_lo_comun(self):
         self.assertEqual(g.fusionar_orden(["c", "a", "b"], ["a", "x", "b", "c"]),
                          ["c", "a", "x", "b"])
+
+
+class JsonLocal(unittest.TestCase):
+    PATS = ["*/sensors-header-sensor*", "*/storage-main"]
+
+    def gv(self, obj):
+        return g._gvariant_texto(json.dumps(obj, separators=(",", ":")))
+
+    def test_conserva_hardware_local_y_sincroniza_lo_demas(self):
+        principal = {"default": {"color": "rojo", "sensors-header-sensor1": '{"path":["k10temp-{$14e3}"]}',
+                                 "sensors-header-sensor2": '{"path":["amdgpu"]}', "storage-main": "[default]"}}
+        local = {"default": {"color": "azul", "sensors-header-sensor1": '{"path":["k10temp-{$167c}"]}',
+                             "storage-main": "[default]"}}
+        res = json.loads(g._texto_gvariant(g.fusionar_json_local(self.gv(principal), self.gv(local), self.PATS)))
+        self.assertEqual(res["default"]["color"], "rojo")
+        self.assertEqual(res["default"]["sensors-header-sensor1"], '{"path":["k10temp-{$167c}"]}')
+        self.assertNotIn("sensors-header-sensor2", res["default"])
+
+    def test_sin_cambios_devuelve_el_valor_local_tal_cual(self):
+        local = {"default": {"color": "rojo", "sensors-header-sensor1": "x"}}
+        principal = {"default": {"color": "rojo", "sensors-header-sensor1": "y"}}
+        valor_local = self.gv(local)
+        self.assertEqual(g.fusionar_json_local(self.gv(principal), valor_local, self.PATS), valor_local)
+
+    def test_texto_gvariant_ida_y_vuelta(self):
+        for texto in ['{"a":"b\\"c"}', "con ' comilla", "salto\nlinea"]:
+            self.assertEqual(g._texto_gvariant(g._gvariant_texto(texto)), texto)
 
 
 if __name__ == "__main__":

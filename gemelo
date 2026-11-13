@@ -63,6 +63,14 @@ DEFECTO: dict = {
         "listas_orden": [
             "/org/gnome/shell/extensions/top-bar-organizer/*-box-order",
         ],
+        # Claves que guardan un JSON {perfil: {ajuste: valor}}: se sincroniza todo menos
+        # los ajustes de hardware, que se quedan como estén en cada equipo.
+        "json_locales": {
+            "/org/gnome/shell/extensions/astra-monitor/profiles": [
+                "*/sensors-header-sensor*", "*/sensors-header-tooltip-sensor*",
+                "*/storage-main", "*/gpu-main",
+            ],
+        },
         "excluir": [
             "/org/gnome/desktop/peripherals/*",
             "/org/gnome/settings-daemon/plugins/power/*",
@@ -83,6 +91,9 @@ DEFECTO: dict = {
             "*/width", "*/height", "*-timestamp", "*/launch-count", "*/launch-time",
             "/org/gnome/deja-dup/*",
             "/org/gnome/shell/extensions/astra-monitor/storage-main",
+            "/org/gnome/shell/extensions/astra-monitor/sensors-header-sensor*",
+            "/org/gnome/shell/extensions/astra-monitor/sensors-header-tooltip-sensor*",
+            "/org/gnome/shell/extensions/astra-monitor/gpu-main",
             "/org/gnome/shell/app-picker-layout",
         ],
     },
@@ -934,6 +945,45 @@ def fusionar_orden(principal: list[str], local: list[str]) -> list[str]:
     return res
 
 
+def _texto_gvariant(valor: str) -> str | None:
+    try:
+        v = ast.literal_eval(valor.strip())
+    except (ValueError, SyntaxError):
+        return None
+    return v if isinstance(v, str) else None
+
+
+def _gvariant_texto(texto: str) -> str:
+    return "'" + texto.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'"
+
+
+def fusionar_json_local(valor_principal: str, valor_local: str, patrones: list[str]) -> str:
+    """Para claves con un JSON {perfil: {ajuste: valor}}: toma el del principal pero deja
+    los ajustes que coinciden con `patrones` («perfil/ajuste») como están aquí."""
+    tp, tl = _texto_gvariant(valor_principal), _texto_gvariant(valor_local)
+    try:
+        p, l = json.loads(tp), json.loads(tl)
+    except (TypeError, ValueError):
+        return valor_principal
+    if not isinstance(p, dict) or not isinstance(l, dict):
+        return valor_principal
+    for perfil, ajustes in p.items():
+        if not isinstance(ajustes, dict):
+            continue
+        propios = l.get(perfil) if isinstance(l.get(perfil), dict) else {}
+        for k in [k for k in ajustes if coincide(f"{perfil}/{k}", patrones)]:
+            if k in propios:
+                ajustes[k] = propios[k]
+            else:
+                del ajustes[k]
+        for k, v in propios.items():
+            if k not in ajustes and coincide(f"{perfil}/{k}", patrones):
+                ajustes[k] = v
+    if p == l:
+        return valor_local
+    return _gvariant_texto(json.dumps(p, separators=(",", ":"), ensure_ascii=False))
+
+
 def dconf_para_aplicar(cfg, man: dict, carpeta: Path, actuales: dict[str, str] | None = None) -> str:
     texto = (carpeta / "dconf.ini").read_text()
     if man["home"] != str(HOME):
@@ -945,12 +995,16 @@ def dconf_para_aplicar(cfg, man: dict, carpeta: Path, actuales: dict[str, str] |
                                      apps_escritorio())
         claves[CLAVE_FAVORITOS] = gvariant_lista(favoritos)
     patrones = cfg["dconf"].get("listas_orden", [])
-    if patrones and any(coincide(k, patrones) for k in claves):
+    json_locales = cfg["dconf"].get("json_locales", {})
+    if any(coincide(k, patrones) or k in json_locales for k in claves):
         if actuales is None:
             actuales = parsear_dconf(ejecutar(["dconf", "dump", "/"]).stdout)
         for k in [k for k in claves if coincide(k, patrones) and k in actuales]:
             claves[k] = gvariant_lista(fusionar_orden(lista_gvariant(claves[k]),
                                                       lista_gvariant(actuales[k])))
+        for k, pats in json_locales.items():
+            if k in claves and k in actuales:
+                claves[k] = fusionar_json_local(claves[k], actuales[k], pats)
     return generar_dconf(claves)
 
 
