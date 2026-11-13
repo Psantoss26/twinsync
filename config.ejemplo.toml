@@ -1,0 +1,30 @@
+# Configuración de gemelo (~/.config/gemelo/config.toml).
+# Las listas reemplazan a las de por defecto; con el sufijo _extra se añaden a ellas.
+# Las de por defecto están en DEFECTO, al principio del programa `gemelo`.
+
+# "principal" = sobremesa (captura y publica); "secundario" = portátil (descarga y aplica)
+rol = "principal"
+
+[nas]
+host = "nas"                          # host SSH (en el portátil, el nombre Tailscale: nas-remoto)
+ruta = "/volume4/PC-Linux/gemelo"
+
+[apps]
+# Paquetes que no se replican (drivers, kernel, firmware…). Admite comodines.
+# excluir_apt_extra = ["steam-*"]
+# excluir_snap_extra = []
+# excluir_flatpak_extra = []
+
+[dconf]
+# Claves de GNOME que no se copian, con su ruta completa. Ejemplo:
+# excluir_extra = ["/org/gnome/desktop/background/*"]
+
+[grub]
+# Aspecto del menú de arranque (tema, resolución, modo y tiempo del menú). Las opciones
+# del kernel no se copian nunca. En el secundario se aplica con `gemelo instalar`.
+# sincronizar = false
+
+[archivos]
+# Rutas relativas a tu carpeta personal (archivos o carpetas, admite comodines).
+# incluir_extra = [".config/obs-studio/basic", ".local/share/nautilus/scripts"]
+# excluir_extra = [".config/autostart/sunshine.desktop"]

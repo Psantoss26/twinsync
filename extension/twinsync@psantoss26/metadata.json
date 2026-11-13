@@ -1,0 +1,10 @@
+{
+  "uuid": "twinsync@psantoss26",
+  "name": "TwinSync",
+  "description": "Top-bar status for TwinSync, which keeps an Ubuntu laptop as a copy of a main desktop: sync now, install pending apps and review uninstalls.",
+  "shell-version": [
+    "50"
+  ],
+  "version": 1,
+  "url": "https://github.com/Psantoss26/twinsync"
+}

@@ -1,0 +1,1306 @@
+#!/usr/bin/env python3
+"""gemelo: mantiene un Ubuntu secundario (portátil) como copia del principal (sobremesa).
+
+El principal captura apps, ajustes de GNOME (dconf) y archivos de configuración en
+una instantánea que sube al NAS por SSH. El secundario la descarga, aplica ajustes y
+archivos (con copia de seguridad de lo que sobrescribe) y deja las apps pendientes
+de instalar con pkexec. Las desinstalaciones del principal se proponen, nunca se
+hacen solas.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import datetime as dt
+import fcntl
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import urllib.parse
+from pathlib import Path
+
+FORMATO = 1
+HOME = Path.home()
+PROGRAMA = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "gemelo" / "config.toml"
+ESTADO_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "gemelo"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "gemelo"
+ESTADO = ESTADO_DIR / "estado.json"
+REGISTRO = ESTADO_DIR / "registro.log"
+MAX_ARCHIVO = 50 * 1024 * 1024
+
+DEFECTO: dict = {
+    "rol": "principal",
+    "nas": {"host": "nas", "ruta": "/volume4/PC-Linux/gemelo"},
+    "apps": {
+        "excluir_apt": [
+            "linux-*", "nvidia-*", "libnvidia-*", "xserver-xorg-video-*", "*-dkms",
+            "firmware-*", "*-firmware", "oem-*", "grub-*", "shim-signed",
+            "intel-microcode", "amd64-microcode",
+        ],
+        "excluir_snap": [
+            "core", "core[0-9]*", "snapd", "bare", "gnome-*", "gtk-common-themes",
+            "mesa-*", "kf5-*", "kf6-*", "canonical-livepatch",
+        ],
+        "excluir_flatpak": [],
+        "excluir_fuentes": [
+            "ubuntu.sources", "ubuntu-esm-*", "*.orig", "*.save", "*.distUpgrade", "*.bak",
+        ],
+    },
+    "dconf": {
+        "excluir": [
+            "/org/gnome/desktop/peripherals/*",
+            "/org/gnome/settings-daemon/plugins/power/*",
+            "/org/gnome/settings-daemon/plugins/color/*",
+            "/org/gnome/desktop/interface/text-scaling-factor",
+            "/org/gnome/desktop/interface/scaling-factor",
+            "/org/gnome/shell/extensions/dash-to-dock/preferred-monitor*",
+            "/org/gtk/settings/file-chooser/*",
+            "/org/gtk/gtk4/settings/file-chooser/*",
+            "/org/gnome/portal/filechooser/*",
+            "/org/gnome/nautilus/window-state/*",
+            "/org/gnome/control-center/*",
+            "/org/gnome/evolution-data-server/*",
+            "/org/gnome/software/*",
+            "/com/ubuntu/update-notifier/*",
+            "*/window-size", "*/window-width", "*/window-height", "*/window-maximized",
+            "*/window-position", "*/window-state", "*last-*",
+            "*/width", "*/height", "*-timestamp", "*/launch-count", "*/launch-time",
+            "/org/gnome/deja-dup/*",
+            "/org/gnome/shell/extensions/astra-monitor/storage-main",
+        ],
+    },
+    "grub": {
+        # Solo el aspecto del menú de arranque; nunca las opciones del kernel.
+        "sincronizar": True,
+        "claves": [
+            "GRUB_THEME", "GRUB_BACKGROUND", "GRUB_GFXMODE", "GRUB_TIMEOUT_STYLE",
+            "GRUB_TIMEOUT", "GRUB_COLOR_NORMAL", "GRUB_COLOR_HIGHLIGHT",
+        ],
+    },
+    "archivos": {
+        "incluir": [
+            ".bashrc", ".zshrc", ".profile", ".p10k.zsh", ".gitconfig", ".oh-my-zsh",
+            ".config/Code/User/settings.json", ".config/Code/User/keybindings.json",
+            ".config/Code/User/snippets",
+            ".config/Cursor/User/settings.json", ".config/Cursor/User/keybindings.json",
+            ".config/Cursor/User/snippets",
+            ".config/sublime-text/Packages/User",
+            ".config/gtk-3.0", ".config/gtk-4.0", ".config/autostart", ".config/menus",
+            ".config/mimeapps.list", ".config/user-dirs.dirs", ".config/fish",
+            ".config/org.gnome.Ptyxis", ".config/tiling-assistant", ".config/gh/config.yml",
+            ".local/share/gnome-shell/extensions", ".local/share/fonts",
+            ".local/share/icons", ".local/share/themes", ".local/share/applications",
+            ".local/share/nautilus/scripts", ".themes", ".icons",
+        ],
+        "excluir": [
+            "*/.git/*", "*/.git", "*/node_modules/*", "*/__pycache__/*", "*.pyc", "*~",
+            "*/cache/*", "*/Cache/*", "*.backup-*", "*.replaced-*", "*.bak",
+            ".local/share/gnome-shell/extensions/gemelo@pablo/*",
+            ".local/share/gnome-shell/extensions/twinsync@psantoss26/*",
+            "*/hosts.yml", "*token*", "*secret*", "*.pem", "*.key",
+            "*/mimeinfo.cache", "*/.uuid", "*/.github/*", "*/session.gvariant",
+        ],
+    },
+}
+
+
+class ErrorGemelo(Exception):
+    pass
+
+
+class SinConexion(ErrorGemelo):
+    pass
+
+
+# ───────────────────────── utilidades ─────────────────────────
+
+def ahora() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def registrar(msg: str, *, mostrar: bool = True) -> None:
+    if mostrar:
+        print(msg)
+    ESTADO_DIR.mkdir(parents=True, exist_ok=True)
+    if REGISTRO.exists() and REGISTRO.stat().st_size > 1_000_000:
+        REGISTRO.replace(REGISTRO.with_suffix(".log.1"))
+    with REGISTRO.open("a") as f:
+        for linea in msg.splitlines() or [""]:
+            f.write(f"{ahora()} {linea}\n")
+
+
+def ejecutar(cmd: list[str], *, entrada: str | bytes | None = None, comprobar: bool = True,
+             texto: bool = True) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, input=entrada, capture_output=True, text=texto)
+    if comprobar and r.returncode != 0:
+        err = r.stderr if texto else r.stderr.decode(errors="replace")
+        raise ErrorGemelo(f"{' '.join(cmd[:3])}… falló: {err.strip()[-500:]}")
+    return r
+
+
+def existe_comando(nombre: str) -> bool:
+    return shutil.which(nombre) is not None
+
+
+def coincide(texto: str, patrones: list[str]) -> bool:
+    return any(fnmatch.fnmatchcase(texto, p) for p in patrones)
+
+
+def sha_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def sha_archivo(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for bloque in iter(lambda: f.read(1 << 20), b""):
+            h.update(bloque)
+    return h.hexdigest()
+
+
+def escribir_json(ruta: Path, datos) -> None:
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ruta.with_name(ruta.name + ".tmp")
+    tmp.write_text(json.dumps(datos, indent=2, ensure_ascii=False, sort_keys=True))
+    tmp.replace(ruta)
+
+
+def leer_json(ruta: Path, defecto=None):
+    try:
+        return json.loads(ruta.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {} if defecto is None else defecto
+
+
+def rel_seguro(rel: str) -> bool:
+    p = Path(rel)
+    return bool(rel) and not p.is_absolute() and ".." not in p.parts
+
+
+def codename() -> str:
+    for linea in Path("/etc/os-release").read_text().splitlines():
+        if linea.startswith("VERSION_CODENAME="):
+            return linea.split("=", 1)[1].strip('"')
+    return ""
+
+
+def cargar_config() -> dict:
+    cfg = json.loads(json.dumps(DEFECTO))
+    if not CONFIG.exists():
+        return cfg
+    with CONFIG.open("rb") as f:
+        usuario = tomllib.load(f)
+    for clave, valor in usuario.items():
+        if isinstance(valor, dict) and isinstance(cfg.get(clave), dict):
+            for k, v in valor.items():
+                if k.endswith("_extra") and isinstance(cfg[clave].get(k[:-6]), list):
+                    cfg[clave][k[:-6]] = cfg[clave][k[:-6]] + list(v)
+                else:
+                    cfg[clave][k] = v
+        else:
+            cfg[clave] = valor
+    if cfg["rol"] not in ("principal", "secundario"):
+        raise ErrorGemelo(f"rol inválido en {CONFIG}: {cfg['rol']!r}")
+    return cfg
+
+
+class Cerrojo:
+    def __enter__(self):
+        ESTADO_DIR.mkdir(parents=True, exist_ok=True)
+        self.f = (ESTADO_DIR / ".cerrojo").open("w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ErrorGemelo("ya hay otra sincronización en marcha")
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def actualizar_estado(**cambios) -> dict:
+    est = leer_json(ESTADO)
+    est.update(cambios)
+    escribir_json(ESTADO, est)
+    return est
+
+
+# ───────────────────────── NAS ─────────────────────────
+
+def _ssh(cfg) -> list[str]:
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15", cfg["nas"]["host"]]
+
+
+def remoto(cfg, comando: str, *, entrada_archivo: Path | None = None,
+           salida_archivo: Path | None = None) -> bytes:
+    stdin = entrada_archivo.open("rb") if entrada_archivo else subprocess.DEVNULL
+    stdout = salida_archivo.open("wb") if salida_archivo else subprocess.PIPE
+    try:
+        r = subprocess.run(_ssh(cfg) + [comando], stdin=stdin, stdout=stdout,
+                           stderr=subprocess.PIPE, timeout=1800)
+    except subprocess.TimeoutExpired:
+        raise SinConexion("el NAS no respondió a tiempo")
+    finally:
+        if entrada_archivo:
+            stdin.close()
+        if salida_archivo:
+            stdout.close()
+    err = "\n".join(l for l in r.stderr.decode(errors="replace").splitlines()
+                    if not l.startswith("**")).strip()
+    if r.returncode == 255:
+        raise SinConexion(f"no se pudo conectar con {cfg['nas']['host']}: {err}")
+    if r.returncode != 0:
+        raise ErrorGemelo(f"error en el NAS: {err}")
+    return r.stdout or b""
+
+
+def subir(cfg, local: Path, nombre: str) -> None:
+    r = shlex.quote(cfg["nas"]["ruta"])
+    n = shlex.quote(nombre)
+    remoto(cfg, f"mkdir -p {r} && cat > {r}/.{n}.tmp && mv -f {r}/.{n}.tmp {r}/{n}",
+           entrada_archivo=local)
+
+
+# ───────────────────────── captura ─────────────────────────
+
+def paquetes_sin_repositorio(salida_policy: str) -> set[str]:
+    """Paquetes cuyo único origen es /var/lib/dpkg/status (.deb instalados a mano)."""
+    con_repo: dict[str, bool] = {}
+    actual = None
+    for linea in salida_policy.splitlines():
+        if linea and not linea.startswith(" ") and linea.endswith(":"):
+            actual = linea[:-1]
+            con_repo[actual] = False
+            continue
+        m = re.match(r"^\s+\d+\s+(\S+)", linea)
+        if actual and m and m.group(1) != "/var/lib/dpkg/status":
+            con_repo[actual] = True
+    return {p for p, tiene in con_repo.items() if not tiene}
+
+
+def capturar_apps(cfg) -> dict:
+    ex = cfg["apps"]
+    apps: dict = {"apt": [], "deb_sueltos": [], "snap": [], "flatpak": [], "flatpak_remotes": []}
+
+    manuales = ejecutar(["apt-mark", "showmanual"]).stdout.split()
+    manuales = sorted(p for p in manuales if not coincide(p, ex["excluir_apt"]))
+    if manuales:
+        policy = ejecutar(["apt-cache", "policy", *manuales], comprobar=False).stdout
+        sueltos = paquetes_sin_repositorio(policy)
+        apps["apt"] = [p for p in manuales if p not in sueltos]
+        apps["deb_sueltos"] = sorted(sueltos)
+
+    if existe_comando("snap"):
+        for linea in ejecutar(["snap", "list"], comprobar=False).stdout.splitlines()[1:]:
+            c = linea.split()
+            if len(c) < 4:
+                continue
+            nombre, canal = c[0], c[3]
+            notas = c[5] if len(c) > 5 else "-"
+            if canal == "-" or coincide(nombre, ex["excluir_snap"]) or notas in ("base", "snapd"):
+                continue
+            apps["snap"].append({"nombre": nombre, "canal": canal, "classic": "classic" in notas})
+
+    if existe_comando("flatpak"):
+        salida = ejecutar(["flatpak", "list", "--app", "--columns=application,origin"],
+                          comprobar=False).stdout
+        for linea in salida.splitlines():
+            c = linea.split("\t")
+            if len(c) >= 2 and c[0] and not coincide(c[0], ex["excluir_flatpak"]):
+                apps["flatpak"].append({"ref": c[0], "remote": c[1]})
+        salida = ejecutar(["flatpak", "remotes", "--columns=name,url"], comprobar=False).stdout
+        for linea in salida.splitlines():
+            c = linea.split("\t")
+            if len(c) >= 2 and c[1].startswith("https://"):
+                apps["flatpak_remotes"].append({"nombre": c[0], "url": c[1]})
+    return apps
+
+
+# Lanzadores (.desktop) en el orden de prioridad de XDG: el primero que aparece gana.
+DIRS_APPS = [
+    HOME / ".local/share/applications",
+    HOME / ".local/share/flatpak/exports/share/applications",
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path("/usr/local/share/applications"),
+    Path("/usr/share/applications"),
+    Path("/var/lib/snapd/desktop/applications"),
+]
+CLAVE_FAVORITOS = "/org/gnome/shell/favorite-apps"
+
+
+def _ejecutable_existe(orden: str) -> bool:
+    try:
+        partes = shlex.split(orden)
+    except ValueError:
+        partes = orden.split()
+    while partes and (partes[0] == "env" or re.match(r"^\w+=", partes[0])):
+        partes.pop(0)
+    if not partes:
+        return True
+    prog = partes[0]
+    return Path(prog).exists() if prog.startswith("/") else shutil.which(prog) is not None
+
+
+def leer_desktop(p: Path) -> dict | None:
+    datos, en_entrada = {}, False
+    try:
+        lineas = p.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for linea in lineas:
+        if linea.startswith("["):
+            if en_entrada:
+                break
+            en_entrada = linea.strip() == "[Desktop Entry]"
+        elif en_entrada and "=" in linea:
+            k, v = linea.split("=", 1)
+            datos.setdefault(k.strip(), v.strip())
+    if datos.get("Type", "Application") != "Application":
+        return None
+    oculta = datos.get("Hidden") == "true" or datos.get("NoDisplay") == "true"
+    probar = datos.get("TryExec") or datos.get("Exec", "")
+    return {"nombre": datos.get("Name", ""), "wmclass": datos.get("StartupWMClass", ""),
+            "ruta": str(p), "usable": not oculta and bool(probar) and _ejecutable_existe(probar)}
+
+
+def apps_escritorio(dirs: list[Path] | None = None) -> dict[str, dict]:
+    """Lanzadores como los ve GNOME: {id: info}."""
+    res: dict[str, dict] = {}
+    for d in dirs or DIRS_APPS:
+        if d.is_dir():
+            for p in sorted(d.glob("*.desktop")):
+                if p.name not in res and (info := leer_desktop(p)):
+                    res[p.name] = info
+    return res
+
+
+def nombres_de_apps(apps: dict, escritorio: dict[str, dict]) -> dict[str, list[str]]:
+    """Nombres visibles de los lanzadores de cada app, para reconocerla aunque aquí
+    esté empaquetada de otra forma (snap en un equipo y .deb en el otro, por ejemplo)."""
+    visibles = {i: a for i, a in escritorio.items() if a["usable"] and a["nombre"]}
+    res: dict[str, set[str]] = {}
+    for s in apps["snap"]:
+        for i, a in visibles.items():
+            if i.startswith(s["nombre"] + "_"):
+                res.setdefault(f"snap:{s['nombre']}", set()).add(a["nombre"])
+    for f in apps["flatpak"]:
+        for i, a in visibles.items():
+            if i == f["ref"] + ".desktop" or i.startswith(f["ref"] + "."):
+                res.setdefault(f"flatpak:{f['ref']}", set()).add(a["nombre"])
+    por_ruta = {a["ruta"]: a["nombre"] for a in visibles.values()
+                if a["ruta"].startswith(("/usr/share/", "/usr/local/share/"))}
+    if por_ruta:
+        apt = set(apps["apt"])
+        salida = ejecutar(["dpkg-query", "-S", *por_ruta], comprobar=False).stdout
+        for linea in salida.splitlines():
+            paquetes, _, ruta = linea.partition(": ")
+            for pkg in paquetes.split(", "):
+                pkg = pkg.split(":")[0]
+                if pkg in apt and ruta in por_ruta:
+                    res.setdefault(f"apt:{pkg}", set()).add(por_ruta[ruta])
+    return {k: sorted(v) for k, v in sorted(res.items())}
+
+
+def lista_gvariant(valor: str) -> list[str]:
+    valor = valor.strip()
+    if valor.startswith("@as "):
+        valor = valor[4:]
+    try:
+        lista = ast.literal_eval(valor)
+    except (ValueError, SyntaxError):
+        return []
+    return [x for x in lista if isinstance(x, str)]
+
+
+def gvariant_lista(lista: list[str]) -> str:
+    return "[" + ", ".join("'" + x.replace("\\", "\\\\").replace("'", "\\'") + "'" for x in lista) + "]"
+
+
+def mapear_favoritos(favoritos: list[str], info: dict[str, dict],
+                     locales: dict[str, dict]) -> list[str]:
+    """Traduce cada icono del dock del principal al lanzador equivalente de este equipo,
+    respetando el orden. Si no hay equivalente, deja el id (aparecerá al instalarla)."""
+    usables = {i: a for i, a in locales.items() if a["usable"]}
+    res: list[str] = []
+    for fid in favoritos:
+        nuevo = fid
+        if fid not in usables and (ref := info.get(fid)) and ref.get("nombre"):
+            cands = [i for i, a in usables.items() if a["nombre"].lower() == ref["nombre"].lower()]
+            if len(cands) > 1 and ref.get("wmclass"):
+                cands = [i for i in cands
+                         if usables[i]["wmclass"].lower() == ref["wmclass"].lower()] or cands
+            if cands:
+                nuevo = cands[0]
+        if nuevo not in res:
+            res.append(nuevo)
+    return res
+
+
+GRUB_CFG = Path("/etc/default/grub.d/90-gemelo-tema.cfg")
+DIRS_TEMAS_GRUB = ("/boot/grub/themes/", "/usr/share/grub/themes/")
+_SIN_VALOR = "\x01sin-valor\x01"
+
+
+def leer_ajustes_grub(claves: list[str]) -> dict[str, str]:
+    """Valores efectivos tras leer /etc/default/grub y /etc/default/grub.d/*.cfg."""
+    claves = [k for k in claves if re.fullmatch(r"GRUB_[A-Z0-9_]+", k)]
+    guion = ('. /etc/default/grub 2>/dev/null; '
+             'for f in /etc/default/grub.d/*.cfg; do [ -r "$f" ] && . "$f"; done; '
+             + "".join(f'printf "%s\\0" "${{{k}-{_SIN_VALOR}}}"; ' for k in claves))
+    valores = ejecutar(["bash", "-c", guion], comprobar=False).stdout.split("\0")
+    return {k: v for k, v in zip(claves, valores) if v != _SIN_VALOR}
+
+
+def texto_grub_cfg(ajustes: dict[str, str]) -> str:
+    lineas = ["# Generado por gemelo: aspecto del menú de GRUB copiado del equipo principal.",
+              "# Para volver al aspecto anterior, borra este archivo y ejecuta: sudo update-grub"]
+    lineas += [f"{k}={shlex.quote(v)}" for k, v in sorted(ajustes.items())]
+    return "\n".join(lineas) + "\n"
+
+
+def validar_grub_cfg(texto: str) -> bool:
+    """Solo comentarios y asignaciones GRUB_X con valor literal (como las genera shlex.quote)."""
+    for linea in texto.splitlines():
+        if linea.startswith("#") or not linea:
+            continue
+        if not re.fullmatch(r"GRUB_[A-Z0-9_]+=('[^']*'|[\w@%+=:,./-]+)", linea):
+            return False
+    return True
+
+
+def ruta_tema_valida(d: str) -> bool:
+    d = os.path.normpath(d)
+    return (d + "/").startswith(DIRS_TEMAS_GRUB) and (d + "/") not in DIRS_TEMAS_GRUB
+
+
+def capturar_grub(cfg, cache) -> tuple[dict | None, dict[str, Path]]:
+    if not cfg["grub"]["sincronizar"] or not Path("/etc/default/grub").exists():
+        return None, {}
+    ajustes = leer_ajustes_grub(cfg["grub"]["claves"])
+    contenido: dict[str, Path] = {}
+    tema: dict[str, str] = {}
+    tema_dir = None
+    if t := ajustes.get("GRUB_THEME"):
+        d = Path(t).parent
+        if ruta_tema_valida(str(d)) and d.is_dir():
+            tema_dir = str(d)
+            for rel, p in recoger_archivos(["*"], [], base=d).items():
+                tema[rel] = cache.sha(p)
+                contenido[f"grub/tema/{rel}"] = p
+        else:
+            registrar(f"  ! tema de GRUB fuera de {DIRS_TEMAS_GRUB}: no se copia")
+            ajustes.pop("GRUB_THEME")
+    fondo = ajustes.get("GRUB_BACKGROUND")
+    if fondo and not (tema_dir and fondo.startswith(tema_dir + "/")):
+        registrar("  ! GRUB_BACKGROUND fuera de la carpeta del tema: no se copia")
+        ajustes.pop("GRUB_BACKGROUND")
+    return {"ajustes": ajustes, "tema_dir": tema_dir, "tema": tema}, contenido
+
+
+def grub_al_dia(g: dict) -> bool:
+    try:
+        if not GRUB_CFG.is_file() or GRUB_CFG.read_text() != texto_grub_cfg(g["ajustes"]):
+            return False
+        for rel, sha in g.get("tema", {}).items():
+            p = Path(g["tema_dir"]) / rel
+            if not p.is_file() or sha_archivo(p) != sha:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def capturar_fuentes(cfg) -> tuple[list[dict], list[dict]]:
+    """Repositorios apt de terceros y sus llaves. Devuelve (fuentes, llaves) con ruta local."""
+    fuentes, llaves, vistas = [], [], set()
+    d = Path("/etc/apt/sources.list.d")
+    for f in sorted(d.iterdir()) if d.is_dir() else []:
+        if not f.is_file() or not re.search(r"\.(list|sources)$", f.name):
+            continue
+        if coincide(f.name, cfg["apps"]["excluir_fuentes"]):
+            continue
+        texto = f.read_text(errors="replace")
+        fuentes.append({"nombre": f.name, "local": str(f)})
+        rutas = re.findall(r"signed-by=([^\s\]]+)", texto, re.I)
+        rutas += re.findall(r"^Signed-By:\s*(/\S+)\s*$", texto, re.M | re.I)
+        for r in rutas:
+            p = Path(r)
+            if p.is_file() and os.access(p, os.R_OK) and str(p) not in vistas:
+                vistas.add(str(p))
+                llaves.append({"destino": str(p), "local": str(p)})
+    return fuentes, llaves
+
+
+def parsear_dconf(texto: str) -> dict[str, str]:
+    """`dconf dump /` → {'/ruta/clave': valor}."""
+    claves, seccion = {}, None
+    for linea in texto.splitlines():
+        m = re.match(r"^\[(.*)\]$", linea)
+        if m:
+            s = m.group(1).strip("/")
+            seccion = "/" + (s + "/" if s else "")
+        elif seccion is not None and "=" in linea:
+            k, v = linea.split("=", 1)
+            claves[seccion + k] = v
+    return claves
+
+
+def generar_dconf(claves: dict[str, str]) -> str:
+    secciones: dict[str, list[str]] = {}
+    for ruta, valor in sorted(claves.items()):
+        sec, k = ruta.rsplit("/", 1)
+        secciones.setdefault(sec.strip("/") or "/", []).append(f"{k}={valor}")
+    return "\n".join(f"[{s}]\n" + "\n".join(l) + "\n" for s, l in secciones.items())
+
+
+def filtrar_dconf(texto: str, excluir: list[str]) -> str:
+    claves = parsear_dconf(texto)
+    return generar_dconf({k: v for k, v in claves.items() if not coincide(k, excluir)})
+
+
+def archivos_en_dconf(texto: str) -> list[str]:
+    """Archivos del home referenciados en dconf (fondo de pantalla, avatar…)."""
+    patron = r"'(?:file://)?(" + re.escape(urllib.parse.quote(str(HOME))) + r"/[^']+)'"
+    res = []
+    for m in re.findall(patron, texto) + re.findall(
+            r"'(?:file://)?(" + re.escape(str(HOME)) + r"/[^']+)'", texto):
+        p = Path(urllib.parse.unquote(m))
+        if p.is_file() and p.stat().st_size <= MAX_ARCHIVO:
+            res.append(str(p.relative_to(HOME)))
+    return sorted(set(res))
+
+
+def recoger_archivos(incluir: list[str], excluir: list[str], base: Path = HOME) -> dict[str, Path]:
+    """{ruta relativa: archivo real}. Sigue enlaces simbólicos sin entrar en bucles."""
+    res: dict[str, Path] = {}
+
+    def añadir_archivo(rel: str, p: Path):
+        if coincide(rel, excluir) or not p.is_file():
+            return
+        if p.stat().st_size > MAX_ARCHIVO:
+            registrar(f"  · omitido por tamaño: {rel}", mostrar=False)
+            return
+        res[rel] = p
+
+    for patron in incluir:
+        for p in sorted(base.glob(patron)):
+            rel = str(p.relative_to(base))
+            if p.is_dir():
+                vistos = set()
+                for raiz, dirs, archivos in os.walk(p, followlinks=True):
+                    real = os.path.realpath(raiz)
+                    if real in vistos:
+                        dirs[:] = []
+                        continue
+                    vistos.add(real)
+                    rel_raiz = os.path.relpath(raiz, base)
+                    dirs[:] = sorted(d for d in dirs
+                                     if not coincide(f"{rel_raiz}/{d}/", excluir)
+                                     and not coincide(f"{rel_raiz}/{d}", excluir))
+                    for a in sorted(archivos):
+                        añadir_archivo(f"{rel_raiz}/{a}", Path(raiz) / a)
+            else:
+                añadir_archivo(rel, p)
+    return res
+
+
+class CacheHashes:
+    def __init__(self):
+        self.ruta = CACHE_DIR / "hashes.json"
+        self.datos = leer_json(self.ruta)
+
+    def sha(self, p: Path) -> str:
+        st = p.stat()
+        clave = os.path.realpath(p)
+        e = self.datos.get(clave)
+        if e and e[0] == st.st_mtime_ns and e[1] == st.st_size:
+            return e[2]
+        h = sha_archivo(p)
+        self.datos[clave] = [st.st_mtime_ns, st.st_size, h]
+        return h
+
+    def guardar(self):
+        escribir_json(self.ruta, self.datos)
+
+
+def preparar_instantanea(cfg) -> tuple[dict, dict[str, Path], str]:
+    """Reúne todo. Devuelve (manifiesto, {nombre_en_tar: archivo_local}, dconf)."""
+    cache = CacheHashes()
+    contenido: dict[str, Path] = {}
+
+    apps = capturar_apps(cfg)
+    fuentes, llaves = capturar_fuentes(cfg)
+    dconf = filtrar_dconf(ejecutar(["dconf", "dump", "/"]).stdout, cfg["dconf"]["excluir"])
+    escritorio = apps_escritorio()
+    favoritos = lista_gvariant(parsear_dconf(dconf).get(CLAVE_FAVORITOS, "[]"))
+
+    man_fuentes = []
+    for f in fuentes:
+        nombre = f"apt/fuentes/{f['nombre']}"
+        contenido[nombre] = Path(f["local"])
+        man_fuentes.append({"nombre": f["nombre"], "sha": cache.sha(Path(f["local"]))})
+    man_llaves = []
+    for i, ll in enumerate(llaves):
+        nombre = f"apt/llaves/{i:02d}-{Path(ll['destino']).name}"
+        contenido[nombre] = Path(ll["local"])
+        man_llaves.append({"destino": ll["destino"], "archivo": nombre,
+                           "sha": cache.sha(Path(ll["local"]))})
+
+    a = cfg["archivos"]
+    archivos = recoger_archivos(a["incluir"], a["excluir"])
+    for rel in archivos_en_dconf(dconf):
+        archivos.setdefault(rel, HOME / rel)
+    man_archivos = {}
+    for rel, p in sorted(archivos.items()):
+        man_archivos[rel] = {"sha": cache.sha(p), "modo": p.stat().st_mode & 0o777}
+        contenido[f"home/{rel}"] = p
+
+    grub, contenido_grub = capturar_grub(cfg, cache)
+    contenido.update(contenido_grub)
+
+    programa = recoger_archivos(["*"], ["*/.git/*", ".git", ".git/*", "*/__pycache__/*",
+                                       "__pycache__/*", "*.pyc"], base=PROGRAMA)
+    man_programa = {rel: cache.sha(p) for rel, p in sorted(programa.items())}
+    for rel, p in programa.items():
+        contenido[f"programa/{rel}"] = p
+    cache.guardar()
+
+    man = {
+        "formato": FORMATO,
+        "home": str(HOME),
+        "codename": codename(),
+        "apps": apps,
+        "nombres": nombres_de_apps(apps, escritorio),
+        "favoritos": {i: {"nombre": escritorio[i]["nombre"], "wmclass": escritorio[i]["wmclass"]}
+                      for i in favoritos if i in escritorio},
+        "fuentes": man_fuentes,
+        "llaves": man_llaves,
+        "dconf_sha": sha_bytes(dconf.encode()),
+        "archivos": man_archivos,
+        "programa": man_programa,
+        "grub": grub,
+    }
+    man["hash"] = sha_bytes(json.dumps(man, sort_keys=True).encode())
+    man["creado"] = ahora()
+    man["host"] = os.uname().nodename
+    return man, contenido, dconf
+
+
+def escribir_tar(destino: Path, man: dict, contenido: dict[str, Path], dconf: str) -> None:
+    def añadir_bytes(tar, nombre, datos: bytes):
+        info = tarfile.TarInfo(nombre)
+        info.size = len(datos)
+        info.mtime = int(dt.datetime.now().timestamp())
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(datos))
+
+    with tarfile.open(destino, "w:gz", compresslevel=6, dereference=True) as tar:
+        añadir_bytes(tar, "manifiesto.json", json.dumps(man, indent=1, ensure_ascii=False).encode())
+        añadir_bytes(tar, "dconf.ini", dconf.encode())
+        for nombre, p in contenido.items():
+            tar.add(str(p), arcname=nombre, recursive=False)
+
+
+def resumen_apps(apps: dict) -> str:
+    return (f"{len(apps['apt'])} apt, {len(apps['snap'])} snap, {len(apps['flatpak'])} flatpak, "
+            f"{len(apps['deb_sueltos'])} .deb sueltos")
+
+
+def capturar(cfg, *, forzar=False, simular=False, salida: Path | None = None) -> None:
+    if cfg["rol"] != "principal" and not (forzar or simular or salida):
+        raise ErrorGemelo("este equipo es secundario: captura solo en el principal (o usa --forzar)")
+    registrar("Capturando el estado de este equipo…")
+    man, contenido, dconf = preparar_instantanea(cfg)
+    registrar(f"  apps: {resumen_apps(man['apps'])}")
+    registrar(f"  repos apt: {len(man['fuentes'])}, llaves: {len(man['llaves'])}")
+    registrar(f"  dconf: {len(parsear_dconf(dconf))} claves; archivos: {len(man['archivos'])}")
+    if man["apps"]["deb_sueltos"]:
+        registrar("  .deb sin repositorio (habrá que instalarlos a mano): "
+                  + ", ".join(man["apps"]["deb_sueltos"]))
+    if simular:
+        return
+    est = leer_json(ESTADO)
+    if salida is None and est.get("publicado_hash") == man["hash"] and not forzar:
+        registrar("Sin cambios desde la última publicación.")
+        actualizar_estado(rol="principal", ultima_sync=ahora(), resultado="ok",
+                          mensaje="sin cambios")
+        return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tar = salida or CACHE_DIR / "subida.tar.gz"
+    escribir_tar(tar, man, contenido, dconf)
+    tam = tar.stat().st_size
+    if salida:
+        registrar(f"Instantánea escrita en {salida} ({tam / 1e6:.1f} MB)")
+        return
+    actual = {"hash": man["hash"], "sha256": sha_archivo(tar), "creado": man["creado"],
+              "host": man["host"], "tamaño": tam}
+    registrar(f"Subiendo {tam / 1e6:.1f} MB al NAS…")
+    subir(cfg, tar, "instantanea.tar.gz")
+    puntero = CACHE_DIR / "actual.json"
+    escribir_json(puntero, actual)
+    subir(cfg, puntero, "actual.json")
+    prog = CACHE_DIR / "programa.tar.gz"
+    with tarfile.open(prog, "w:gz") as t:
+        for rel in man["programa"]:
+            t.add(str(PROGRAMA / rel), arcname=f"gemelo/{rel}", recursive=False)
+    subir(cfg, prog, "programa.tar.gz")
+    tar.unlink(missing_ok=True)
+    actualizar_estado(rol="principal", ultima_sync=ahora(), resultado="ok",
+                      mensaje="instantánea publicada", publicado_hash=man["hash"],
+                      instantanea={"hash": man["hash"], "creado": man["creado"],
+                                   "host": man["host"]})
+    registrar("Instantánea publicada.")
+
+
+# ───────────────────────── aplicación ─────────────────────────
+
+def descargar(cfg, forzar=False) -> tuple[dict, Path, bool]:
+    """Descarga la instantánea si es nueva. Devuelve (manifiesto, carpeta, es_nueva)."""
+    r = shlex.quote(cfg["nas"]["ruta"])
+    try:
+        actual = json.loads(remoto(cfg, f"cat {r}/actual.json"))
+    except json.JSONDecodeError:
+        raise ErrorGemelo("actual.json del NAS está dañado")
+    except ErrorGemelo as e:
+        if isinstance(e, SinConexion):
+            raise
+        raise ErrorGemelo("aún no hay instantánea en el NAS: ejecuta `gemelo capturar` en el principal")
+    carpeta = CACHE_DIR / "actual"
+    man_local = leer_json(carpeta / "manifiesto.json")
+    if man_local.get("hash") == actual["hash"] and not forzar:
+        return man_local, carpeta, False
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tar = CACHE_DIR / "descarga.tar.gz"
+    registrar(f"Descargando instantánea de {actual['host']} ({actual['creado']})…")
+    remoto(cfg, f"cat {r}/instantanea.tar.gz", salida_archivo=tar)
+    if sha_archivo(tar) != actual["sha256"]:
+        tar.unlink(missing_ok=True)
+        raise ErrorGemelo("la instantánea descargada no coincide (¿se estaba subiendo?); reintenta")
+    nueva = Path(tempfile.mkdtemp(dir=CACHE_DIR, prefix="extr-"))
+    with tarfile.open(tar) as t:
+        t.extractall(nueva, filter="data")
+    tar.unlink()
+    if carpeta.exists():
+        shutil.rmtree(carpeta)
+    nueva.rename(carpeta)
+    man = json.loads((carpeta / "manifiesto.json").read_text())
+    if man.get("formato") != FORMATO:
+        raise ErrorGemelo(f"formato de instantánea {man.get('formato')} no soportado; actualiza gemelo")
+    return man, carpeta, True
+
+
+def instalados() -> dict[str, set[str]]:
+    res = {"apt": set(), "snap": set(), "flatpak": set()}
+    salida = ejecutar(["dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\n"],
+                      comprobar=False).stdout
+    res["apt"] = {l.split("\t")[0] for l in salida.splitlines() if l.endswith("\tinstalled")}
+    if existe_comando("snap"):
+        res["snap"] = {l.split()[0] for l in ejecutar(["snap", "list"], comprobar=False)
+                       .stdout.splitlines()[1:] if l.strip()}
+    if existe_comando("flatpak"):
+        res["flatpak"] = set(ejecutar(["flatpak", "list", "--app", "--columns=application"],
+                                      comprobar=False).stdout.split())
+    return res
+
+
+def ids_apps(apps: dict) -> set[str]:
+    return ({f"apt:{p}" for p in apps.get("apt", [])}
+            | {f"snap:{s['nombre']}" for s in apps.get("snap", [])}
+            | {f"flatpak:{f['ref']}" for f in apps.get("flatpak", [])})
+
+
+def calcular_pendientes(cfg, man: dict, carpeta: Path, est: dict, inst: dict,
+                        escritorio: dict[str, dict] | None = None) -> dict:
+    ex = cfg["apps"]
+    apps = man["apps"]
+    faltan = []
+    faltan += [f"apt:{p}" for p in apps["apt"]
+               if p.split(":")[0] not in inst["apt"] and not coincide(p, ex["excluir_apt"])]
+    faltan += [f"snap:{s['nombre']}" for s in apps["snap"]
+               if s["nombre"] not in inst["snap"] and not coincide(s["nombre"], ex["excluir_snap"])]
+    faltan += [f"flatpak:{f['ref']}" for f in apps["flatpak"]
+               if f["ref"] not in inst["flatpak"] and not coincide(f["ref"], ex["excluir_flatpak"])]
+
+    # Si la misma app ya está aquí con otro formato (p. ej. Spotify .deb frente a snap),
+    # no se instala otra vez: se reconoce por el nombre visible de sus lanzadores.
+    if escritorio is None:
+        escritorio = apps_escritorio()
+    nombres_locales = {a["nombre"].lower() for a in escritorio.values() if a["usable"]}
+    nombres = man.get("nombres", {})
+    equivalentes = [i for i in faltan if nombres.get(i)
+                    and all(n.lower() in nombres_locales for n in nombres[i])]
+    instalar = [i for i in faltan if i not in equivalentes]
+
+    fuentes = []
+    if man.get("codename") == codename():
+        for f in man["fuentes"]:
+            if coincide(f["nombre"], ex["excluir_fuentes"]):
+                continue
+            local = Path("/etc/apt/sources.list.d") / f["nombre"]
+            if not local.exists() or sha_archivo(local) != f["sha"]:
+                fuentes.append(f"fuente:{f['nombre']}")
+        for ll in man["llaves"]:
+            local = Path(ll["destino"])
+            try:
+                igual = local.exists() and sha_archivo(local) == ll["sha"]
+            except PermissionError:
+                igual = True
+            if not igual:
+                fuentes.append(f"llave:{ll['destino']}")
+
+    g = man.get("grub")
+    if g and cfg["rol"] == "secundario" and cfg["grub"]["sincronizar"] and not grub_al_dia(g):
+        fuentes.append("grub:tema")
+
+    # Desinstalaciones: solo lo que el principal tenía en la anterior instantánea aplicada,
+    # ya no tiene, y aquí sigue instalado. Lo propio del portátil nunca se toca.
+    ahora_ids = ids_apps(apps)
+    previas = set(est.get("apps_aplicadas", []))
+    ignorados = set(est.get("ignorados", []))
+    quitar = (set(est.get("pendientes", {}).get("quitar", [])) | (previas - ahora_ids)) - ahora_ids
+    instalado = lambda i: i.split(":", 1)[1].split(":")[0] in inst[i.split(":", 1)[0]]
+    quitar = sorted(i for i in quitar if i not in ignorados and instalado(i))
+
+    sueltos = [p for p in apps.get("deb_sueltos", []) if p not in inst["apt"]]
+    return {"instalar": instalar, "fuentes": fuentes, "quitar": quitar, "sueltos": sueltos,
+            "equivalentes": equivalentes}
+
+
+def aplicar_archivos(man: dict, carpeta: Path, copias: Path, simular: bool) -> tuple[list[str], bool]:
+    cambiados, extension_nueva = [], False
+    raiz_ext = ".local/share/gnome-shell/extensions/"
+    for rel, info in man["archivos"].items():
+        if not rel_seguro(rel):
+            continue
+        destino = HOME / rel
+        if destino.is_symlink():
+            destino = destino.resolve()
+        try:
+            if destino.is_file() and sha_archivo(destino) == info["sha"]:
+                continue
+        except OSError:
+            pass
+        if rel.startswith(raiz_ext):
+            uuid = rel[len(raiz_ext):].split("/")[0]
+            if not (HOME / raiz_ext / uuid).exists():
+                extension_nueva = True
+        cambiados.append(rel)
+        if simular:
+            continue
+        try:
+            if destino.is_file():
+                copia = copias / rel
+                copia.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(destino, copia)
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            tmp = destino.with_name(f".{destino.name}.gemelo-tmp")
+            shutil.copyfile(carpeta / "home" / rel, tmp)
+            os.chmod(tmp, info.get("modo", 0o644))
+            tmp.replace(destino)
+        except OSError as e:
+            registrar(f"  ! no se pudo escribir {rel}: {e}")
+    return cambiados, extension_nueva
+
+
+def dconf_para_aplicar(cfg, man: dict, carpeta: Path) -> str:
+    texto = (carpeta / "dconf.ini").read_text()
+    if man["home"] != str(HOME):
+        texto = texto.replace(man["home"], str(HOME))
+        texto = texto.replace(urllib.parse.quote(man["home"]), urllib.parse.quote(str(HOME)))
+    claves = parsear_dconf(filtrar_dconf(texto, cfg["dconf"]["excluir"]))
+    if CLAVE_FAVORITOS in claves and "favoritos" in man:
+        favoritos = mapear_favoritos(lista_gvariant(claves[CLAVE_FAVORITOS]), man["favoritos"],
+                                     apps_escritorio())
+        claves[CLAVE_FAVORITOS] = gvariant_lista(favoritos)
+    return generar_dconf(claves)
+
+
+def actualizar_programa(man: dict, carpeta: Path, simular: bool) -> bool:
+    """El secundario se actualiza solo si el programa no es un repo git."""
+    if (PROGRAMA / ".git").exists() or not man.get("programa"):
+        return False
+    cambios = [rel for rel, sha in man["programa"].items() if rel_seguro(rel) and (
+        not (PROGRAMA / rel).is_file() or sha_archivo(PROGRAMA / rel) != sha)]
+    if cambios and not simular:
+        for rel in cambios:
+            (PROGRAMA / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(carpeta / "programa" / rel, PROGRAMA / rel)
+            if rel == "gemelo":
+                os.chmod(PROGRAMA / rel, 0o755)
+    return bool(cambios)
+
+
+def aplicar(cfg, *, forzar=False, simular=False, auto=False) -> None:
+    if cfg["rol"] == "principal" and not (simular or forzar):
+        raise ErrorGemelo("este equipo es el principal: aplicar solo en el secundario "
+                          "(usa `gemelo diferencias` para ver qué cambiaría)")
+    est = leer_json(ESTADO)
+    man, carpeta, nueva = descargar(cfg, forzar=forzar or simular)
+    debe_aplicar = nueva or est.get("aplicado_hash") != man["hash"] or forzar
+    inst = instalados()
+
+    if man.get("codename") != codename():
+        registrar(f"  ! el principal usa Ubuntu «{man.get('codename')}» y este «{codename()}»: "
+                  "no se copian repositorios apt")
+
+    if debe_aplicar or simular:
+        copias = ESTADO_DIR / "copias" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        cambiados, ext_nueva = aplicar_archivos(man, carpeta, copias, simular)
+        dconf = dconf_para_aplicar(cfg, man, carpeta)
+        actual = ejecutar(["dconf", "dump", "/"]).stdout
+        claves_nuevas, claves_actuales = parsear_dconf(dconf), parsear_dconf(actual)
+        dconf_cambios = sorted(k for k, v in claves_nuevas.items() if claves_actuales.get(k) != v)
+        prog = actualizar_programa(man, carpeta, simular)
+
+        verbo = "Cambiarían" if simular else "Actualizados"
+        registrar(f"{verbo} {len(cambiados)} archivos y {len(dconf_cambios)} ajustes de GNOME"
+                  + (" (y el propio gemelo)" if prog else ""))
+        for rel in cambiados[:40]:
+            registrar(f"  archivo  {rel}")
+        if len(cambiados) > 40:
+            registrar(f"  … y {len(cambiados) - 40} archivos más")
+        for k in dconf_cambios[:40]:
+            registrar(f"  ajuste   {k}")
+        if len(dconf_cambios) > 40:
+            registrar(f"  … y {len(dconf_cambios) - 40} ajustes más")
+
+        if not simular:
+            if dconf_cambios:
+                copias.mkdir(parents=True, exist_ok=True)
+                (copias / "dconf-antes.ini").write_text(actual)
+                ejecutar(["dconf", "load", "/"], entrada=dconf)
+            est = actualizar_estado(
+                aplicado_hash=man["hash"],
+                reinicio_sesion=ahora() if ext_nueva else est.get("reinicio_sesion"),
+                ultimos_cambios={"archivos": len(cambiados), "dconf": len(dconf_cambios),
+                                 "copia": str(copias) if copias.exists() else None},
+            )
+    else:
+        registrar("La configuración ya está al día.")
+
+    pend = calcular_pendientes(cfg, man, carpeta, est, inst)
+    mostrar_pendientes(pend, simular)
+    if simular:
+        return
+    previos = set(est.get("pendientes", {}).get("instalar", [])) | set(
+        est.get("pendientes", {}).get("quitar", []))
+    actualizar_estado(rol=cfg["rol"], ultima_sync=ahora(), resultado="ok", mensaje="al día",
+                      pendientes=pend, apps_aplicadas=sorted(ids_apps(man["apps"])),
+                      instantanea={"hash": man["hash"], "creado": man["creado"],
+                                   "host": man["host"]})
+    nuevos = (set(pend["instalar"]) | set(pend["quitar"])) - previos
+    if auto and nuevos and existe_comando("notify-send"):
+        n_i, n_q = len(pend["instalar"]) + len(pend["fuentes"]), len(pend["quitar"])
+        partes = [f"{n_i} apps por instalar"] if n_i else []
+        partes += [f"{n_q} desinstaladas en el principal"] if n_q else []
+        ejecutar(["notify-send", "-i", "emblem-synchronizing-symbolic", "-a", "Gemelo",
+                  "Cambios de apps del sobremesa", ", ".join(partes)], comprobar=False)
+
+
+def mostrar_pendientes(pend: dict, simular: bool) -> None:
+    if pend["fuentes"] or pend["instalar"]:
+        registrar(f"Apps por instalar ({len(pend['instalar'])}) y repos/sistema ({len(pend['fuentes'])}): "
+                  + ", ".join(pend["fuentes"] + pend["instalar"]))
+        if not simular:
+            registrar("  → `gemelo instalar` para instalarlas")
+    if pend["quitar"]:
+        registrar(f"Desinstaladas en el principal ({len(pend['quitar'])}): " + ", ".join(pend["quitar"]))
+        if not simular:
+            registrar("  → `gemelo quitar --todo` o `gemelo ignorar --todo`")
+    if pend.get("equivalentes"):
+        registrar("Ya instaladas aquí con otro formato (no se duplican): "
+                  + ", ".join(pend["equivalentes"]))
+    if pend["sueltos"]:
+        registrar("Instaladas en el principal desde .deb sin repositorio (a mano): "
+                  + ", ".join(pend["sueltos"]))
+
+
+def refrescar_pendientes(cfg) -> dict:
+    carpeta = CACHE_DIR / "actual"
+    man = leer_json(carpeta / "manifiesto.json")
+    if not man:
+        raise ErrorGemelo("no hay instantánea descargada: ejecuta `gemelo sincronizar`")
+    est = leer_json(ESTADO)
+    pend = calcular_pendientes(cfg, man, carpeta, est, instalados())
+    actualizar_estado(pendientes=pend)
+    return pend
+
+
+# ───────────────────────── instalar / quitar (root) ─────────────────────────
+
+NOMBRE_PAQUETE = re.compile(r"[a-z0-9][a-z0-9+.\-]*(:[a-z0-9]+)?")
+NOMBRE_SNAP = re.compile(r"[a-z0-9][a-z0-9\-]*")
+NOMBRE_FLATPAK = re.compile(r"[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)+")
+DIRS_LLAVES = ("/etc/apt/keyrings/", "/usr/share/keyrings/", "/etc/apt/trusted.gpg.d/")
+
+
+def ejecutar_como_root(accion: str, plan: dict) -> int:
+    plan_ruta = ESTADO_DIR / f"plan-{accion}.json"
+    escribir_json(plan_ruta, plan)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "_root", accion, str(plan_ruta)]
+    if os.geteuid() != 0:
+        cmd = ["pkexec"] + cmd
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for linea in proc.stdout:
+        registrar(linea.rstrip())
+    rc = proc.wait()
+    plan_ruta.unlink(missing_ok=True)
+    if rc in (126, 127) and os.geteuid() != 0:
+        registrar("Autorización cancelada.")
+    return rc
+
+
+def instalar(cfg, solo: list[str] | None = None) -> None:
+    pend = refrescar_pendientes(cfg)
+    carpeta = CACHE_DIR / "actual"
+    man = leer_json(carpeta / "manifiesto.json")
+    elegidos = set(solo) if solo else set(pend["instalar"]) | set(pend["fuentes"])
+    if not elegidos:
+        registrar("No hay nada pendiente de instalar.")
+        return
+    snaps = {s["nombre"]: s for s in man["apps"]["snap"]}
+    flats = {f["ref"]: f for f in man["apps"]["flatpak"]}
+    plan = {
+        "fuentes": [{"nombre": f["nombre"], "origen": str(carpeta / "apt/fuentes" / f["nombre"])}
+                    for f in man["fuentes"] if f"fuente:{f['nombre']}" in elegidos],
+        "llaves": [{"destino": l["destino"], "origen": str(carpeta / l["archivo"])}
+                   for l in man["llaves"] if f"llave:{l['destino']}" in elegidos],
+        "apt": [i[4:] for i in sorted(elegidos) if i.startswith("apt:")],
+        "snap": [snaps[i[5:]] for i in sorted(elegidos) if i.startswith("snap:") and i[5:] in snaps],
+        "flatpak": [flats[i[8:]] for i in sorted(elegidos) if i.startswith("flatpak:") and i[8:] in flats],
+        "flatpak_remotes": man["apps"].get("flatpak_remotes", []),
+    }
+    if "grub:tema" in elegidos and (g := man.get("grub")):
+        plan["grub"] = {"cfg": texto_grub_cfg(g["ajustes"]), "tema_dir": g["tema_dir"],
+                        "origen": str(carpeta / "grub/tema"), "archivos": sorted(g["tema"])}
+    registrar(f"Instalando {len(elegidos)} elementos (se pedirá tu contraseña)…")
+    ejecutar_como_root("instalar", plan)
+    pend = refrescar_pendientes(cfg)
+    registrar(f"Quedan {len(pend['instalar']) + len(pend['fuentes'])} pendientes de instalar.")
+
+
+def quitar(cfg, nombres: list[str], todo: bool) -> None:
+    pend = refrescar_pendientes(cfg)
+    elegidos = pend["quitar"] if todo else [n for n in pend["quitar"] if n in nombres or n.split(":", 1)[1] in nombres]
+    if not elegidos:
+        registrar("No hay nada que desinstalar.")
+        return
+    plan = {"apt": [i[4:] for i in elegidos if i.startswith("apt:")],
+            "snap": [i[5:] for i in elegidos if i.startswith("snap:")],
+            "flatpak": [i[8:] for i in elegidos if i.startswith("flatpak:")]}
+    registrar("Desinstalando: " + ", ".join(elegidos))
+    ejecutar_como_root("quitar", plan)
+    refrescar_pendientes(cfg)
+
+
+def ignorar(cfg, nombres: list[str], todo: bool) -> None:
+    pend = refrescar_pendientes(cfg)
+    elegidos = pend["quitar"] if todo else [n for n in pend["quitar"] if n in nombres or n.split(":", 1)[1] in nombres]
+    est = leer_json(ESTADO)
+    actualizar_estado(ignorados=sorted(set(est.get("ignorados", [])) | set(elegidos)))
+    refrescar_pendientes(cfg)
+    registrar("Se mantendrán en este equipo: " + (", ".join(elegidos) or "nada"))
+
+
+def _validar(lista, patron, tipo):
+    for n in lista:
+        if not patron.fullmatch(n):
+            raise ErrorGemelo(f"nombre de {tipo} no válido: {n!r}")
+
+
+def _root_cmd(cmd: list[str]) -> bool:
+    print("$ " + " ".join(cmd), flush=True)
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    r = subprocess.run(cmd, env=env, stdout=sys.stdout, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        print(f"  ✗ falló ({r.returncode})", flush=True)
+    return r.returncode == 0
+
+
+def root(accion: str, plan_ruta: str) -> int:
+    if os.geteuid() != 0:
+        raise ErrorGemelo("_root debe ejecutarse como root")
+    plan = json.loads(Path(plan_ruta).read_text())
+    _validar(plan.get("apt", []), NOMBRE_PAQUETE, "paquete")
+    snaps = [s["nombre"] if isinstance(s, dict) else s for s in plan.get("snap", [])]
+    _validar(snaps, NOMBRE_SNAP, "snap")
+    flats = [f["ref"] if isinstance(f, dict) else f for f in plan.get("flatpak", [])]
+    _validar(flats, NOMBRE_FLATPAK, "flatpak")
+    fallos = 0
+
+    if accion == "instalar":
+        if gr := plan.get("grub"):
+            if not validar_grub_cfg(gr["cfg"]):
+                raise ErrorGemelo("configuración de GRUB no válida")
+            if gr.get("tema_dir"):
+                if not ruta_tema_valida(gr["tema_dir"]):
+                    raise ErrorGemelo(f"carpeta de tema no permitida: {gr['tema_dir']}")
+                destino = Path(os.path.normpath(gr["tema_dir"]))
+                for rel in gr["archivos"]:
+                    if not rel_seguro(rel):
+                        raise ErrorGemelo(f"ruta no válida en el tema: {rel!r}")
+                    (destino / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(Path(gr["origen"]) / rel, destino / rel)
+                    os.chmod(destino / rel, 0o644)
+                print(f"tema de GRUB copiado en {destino}", flush=True)
+            GRUB_CFG.parent.mkdir(parents=True, exist_ok=True)
+            GRUB_CFG.write_text(gr["cfg"])
+            os.chmod(GRUB_CFG, 0o644)
+            print(f"ajustes de GRUB en {GRUB_CFG}", flush=True)
+            fallos += not _root_cmd(["update-grub"])
+        for f in plan.get("fuentes", []):
+            if not re.fullmatch(r"[\w.\-]+\.(list|sources)", f["nombre"]):
+                raise ErrorGemelo(f"nombre de repositorio no válido: {f['nombre']!r}")
+            shutil.copyfile(f["origen"], f"/etc/apt/sources.list.d/{f['nombre']}")
+            os.chmod(f"/etc/apt/sources.list.d/{f['nombre']}", 0o644)
+            print(f"repositorio añadido: {f['nombre']}", flush=True)
+        for ll in plan.get("llaves", []):
+            destino = os.path.normpath(ll["destino"])
+            if not destino.startswith(DIRS_LLAVES):
+                raise ErrorGemelo(f"ruta de llave no permitida: {destino}")
+            os.makedirs(os.path.dirname(destino), exist_ok=True)
+            shutil.copyfile(ll["origen"], destino)
+            os.chmod(destino, 0o644)
+            print(f"llave instalada: {destino}", flush=True)
+        if plan.get("apt") or plan.get("fuentes") or plan.get("llaves"):
+            _root_cmd(["apt-get", "update"])
+        if plan.get("apt"):
+            if not _root_cmd(["apt-get", "install", "-y", *plan["apt"]]):
+                for p in plan["apt"]:  # instala lo que se pueda, uno a uno
+                    fallos += not _root_cmd(["apt-get", "install", "-y", p])
+        for s in plan.get("snap", []):
+            cmd = ["snap", "install", s["nombre"], f"--channel={s['canal']}"]
+            fallos += not _root_cmd(cmd + (["--classic"] if s.get("classic") else []))
+        if plan.get("flatpak"):
+            for r in plan.get("flatpak_remotes", []):
+                if re.fullmatch(r"[\w.\-]+", r["nombre"]) and r["url"].startswith("https://"):
+                    _root_cmd(["flatpak", "remote-add", "--if-not-exists", "--system",
+                               r["nombre"], r["url"]])
+            for f in plan["flatpak"]:
+                fallos += not _root_cmd(["flatpak", "install", "-y", "--noninteractive", "--system",
+                                         f["remote"], f["ref"]])
+    elif accion == "quitar":
+        if plan.get("apt"):
+            fallos += not _root_cmd(["apt-get", "remove", "-y", *plan["apt"]])
+        for s in snaps:
+            fallos += not _root_cmd(["snap", "remove", s])
+        for f in flats:
+            fallos += not _root_cmd(["flatpak", "uninstall", "-y", "--noninteractive", f])
+    else:
+        raise ErrorGemelo(f"acción desconocida: {accion}")
+    return 1 if fallos else 0
+
+
+# ───────────────────────── estado / CLI ─────────────────────────
+
+def mostrar_estado(cfg, como_json: bool) -> None:
+    est = leer_json(ESTADO)
+    est.setdefault("rol", cfg["rol"])
+    if como_json:
+        print(json.dumps(est, indent=2, ensure_ascii=False))
+        return
+    print(f"Rol: {cfg['rol']}   NAS: {cfg['nas']['host']}:{cfg['nas']['ruta']}")
+    print(f"Última sincronización: {est.get('ultima_sync', 'nunca')} "
+          f"({est.get('resultado', '-')}: {est.get('mensaje', '')})")
+    if inst := est.get("instantanea"):
+        print(f"Instantánea: {inst['creado']} desde {inst['host']}")
+    pend = est.get("pendientes")
+    if pend:
+        mostrar_pendientes(pend, simular=False)
+    if est.get("reinicio_sesion"):
+        print(f"Se añadieron extensiones el {est['reinicio_sesion']}: si no has cerrado sesión "
+              "desde entonces, hazlo para cargarlas.")
+
+
+def sincronizar(cfg, auto: bool) -> None:
+    if cfg["rol"] == "principal":
+        capturar(cfg)
+    else:
+        aplicar(cfg, auto=auto)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="gemelo", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="orden", required=True)
+    p = sub.add_parser("sincronizar", help="captura (principal) o aplica (secundario)")
+    p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    p = sub.add_parser("capturar", help="publica el estado de este equipo en el NAS")
+    p.add_argument("--forzar", action="store_true")
+    p.add_argument("--simular", action="store_true", help="solo muestra qué se capturaría")
+    p.add_argument("--salida", type=Path, help="escribe la instantánea en un archivo local")
+    p = sub.add_parser("aplicar", help="aplica la instantánea del NAS en este equipo")
+    p.add_argument("--forzar", action="store_true", help="vuelve a aplicarla aunque no haya cambios")
+    p.add_argument("--simular", action="store_true")
+    sub.add_parser("diferencias", help="muestra qué cambiaría al aplicar, sin tocar nada")
+    p = sub.add_parser("estado", help="resumen del último resultado")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("instalar", help="instala las apps pendientes (pide contraseña)")
+    p.add_argument("nombres", nargs="*", help="p. ej. apt:htop snap:spotify (por defecto, todas)")
+    for orden, ayuda in (("quitar", "desinstala lo que el principal ya no tiene"),
+                         ("ignorar", "mantiene aquí apps que el principal desinstaló")):
+        p = sub.add_parser(orden, help=ayuda)
+        p.add_argument("nombres", nargs="*")
+        p.add_argument("--todo", action="store_true")
+    p = sub.add_parser("_root")
+    p.add_argument("accion")
+    p.add_argument("plan")
+    a = ap.parse_args(argv)
+
+    if a.orden == "_root":
+        try:
+            return root(a.accion, a.plan)
+        except ErrorGemelo as e:
+            print(f"error: {e}", flush=True)
+            return 2
+
+    try:
+        cfg = cargar_config()
+        if a.orden == "estado":
+            mostrar_estado(cfg, a.json)
+            return 0
+        with Cerrojo():
+            if a.orden == "sincronizar":
+                sincronizar(cfg, a.auto)
+            elif a.orden == "capturar":
+                capturar(cfg, forzar=a.forzar, simular=a.simular, salida=a.salida)
+            elif a.orden == "aplicar":
+                aplicar(cfg, forzar=a.forzar, simular=a.simular)
+            elif a.orden == "diferencias":
+                aplicar(cfg, simular=True)
+            elif a.orden == "instalar":
+                instalar(cfg, a.nombres or None)
+            elif a.orden == "quitar":
+                quitar(cfg, a.nombres, a.todo)
+            elif a.orden == "ignorar":
+                ignorar(cfg, a.nombres, a.todo)
+        return 0
+    except SinConexion as e:
+        registrar(f"Sin conexión: {e}")
+        actualizar_estado(rol=cfg["rol"], ultima_sync=ahora(), resultado="sin_conexion",
+                          mensaje="NAS no disponible")
+        return 0 if getattr(a, "auto", False) else 3
+    except ErrorGemelo as e:
+        registrar(f"error: {e}")
+        if a.orden in ("sincronizar", "capturar", "aplicar"):
+            actualizar_estado(ultima_sync=ahora(), resultado="error", mensaje=str(e)[:200])
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

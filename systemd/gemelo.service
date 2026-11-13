@@ -1,0 +1,9 @@
+[Unit]
+Description=Gemelo: sincroniza configuración y apps entre el sobremesa y el portátil
+After=network-online.target graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/gemelo sincronizar --auto
+Nice=10
+IOSchedulingClass=idle
