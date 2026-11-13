@@ -245,5 +245,29 @@ class JsonLocal(unittest.TestCase):
             self.assertEqual(g._texto_gvariant(g._gvariant_texto(texto)), texto)
 
 
+class Publicados(unittest.TestCase):
+    def test_diferencias_entre_instantaneas(self):
+        with tempfile.TemporaryDirectory() as d:
+            viejo = g.PUBLICADO
+            g.PUBLICADO = Path(d) / "publicado.json"
+            try:
+                man = {"creado": "t1", "programa": {"gemelo": "a"}, "grub": None,
+                       "archivos": {".zshrc": {"sha": "1"}, ".bashrc": {"sha": "2"}},
+                       "apps": {"apt": ["htop"], "snap": [], "flatpak": []}}
+                primera = g.diferencias_publicadas(man, "[org/x]\na=1\n")
+                self.assertTrue(primera["primera"])
+                man2 = {"creado": "t2", "programa": {"gemelo": "a"}, "grub": None,
+                        "archivos": {".zshrc": {"sha": "9"}},
+                        "apps": {"apt": ["htop", "vim"], "snap": [], "flatpak": []}}
+                d2 = g.diferencias_publicadas(man2, "[org/x]\na=2\nb=3\n")
+                self.assertEqual(d2["archivos"], [".zshrc", ".bashrc (eliminado)"])
+                self.assertEqual(d2["ajustes"], ["/org/x/a", "/org/x/b"])
+                self.assertEqual(d2["valores"]["/org/x/a"], ["1", "2"])
+                self.assertEqual(d2["apps_nuevas"], ["apt:vim"])
+                self.assertFalse(d2["programa"])
+            finally:
+                g.PUBLICADO = viejo
+
+
 if __name__ == "__main__":
     unittest.main()

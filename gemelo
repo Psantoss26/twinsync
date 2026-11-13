@@ -94,6 +94,7 @@ DEFECTO: dict = {
             "/org/gnome/shell/extensions/astra-monitor/sensors-header-sensor*",
             "/org/gnome/shell/extensions/astra-monitor/sensors-header-tooltip-sensor*",
             "/org/gnome/shell/extensions/astra-monitor/gpu-main",
+            "/org/gnome/shell/extensions/Bluetooth-Battery-Meter/device-list",
             "/org/gnome/shell/app-picker-layout",
         ],
     },
@@ -775,8 +776,10 @@ def capturar(cfg, *, forzar=False, simular=False, salida: Path | None = None) ->
             t.add(str(PROGRAMA / rel), arcname=f"gemelo/{rel}", recursive=False)
     subir(cfg, prog, "programa.tar.gz")
     tar.unlink(missing_ok=True)
+    publicados = diferencias_publicadas(man, dconf)
     actualizar_estado(rol="principal", ultima_sync=ahora(), resultado="ok",
                       mensaje="instantánea publicada", publicado_hash=man["hash"],
+                      publicados=publicados,
                       instantanea={"hash": man["hash"], "creado": man["creado"],
                                    "host": man["host"]})
     registrar("Instantánea publicada.")
@@ -1030,8 +1033,48 @@ def calcular_cambios(cfg, man: dict, carpeta: Path) -> dict:
     nuevas = parsear_dconf(dconf_para_aplicar(cfg, man, carpeta, actuales))
     ajustes = sorted(k for k, v in nuevas.items() if actuales.get(k) != v)
     return {"hash": man["hash"], "archivos": archivos, "ajustes": ajustes,
+            "valores": valores_cambiados(ajustes, actuales, nuevas),
             "programa": actualizar_programa(man, carpeta, simular=True),
             "extension_nueva": ext_nueva}
+
+
+def _corto(v: str | None, n: int = 140) -> str | None:
+    if v is None:
+        return None
+    return v if len(v) <= n else v[:n - 1] + "…"
+
+
+def valores_cambiados(claves: list[str], antes: dict[str, str], despues: dict[str, str]) -> dict:
+    """{clave: [valor actual, valor nuevo]} recortados, para enseñarlos en la extensión."""
+    return {k: [_corto(antes.get(k)), _corto(despues.get(k))] for k in claves[:400]}
+
+
+PUBLICADO = CACHE_DIR / "publicado.json"
+
+
+def diferencias_publicadas(man: dict, dconf: str) -> dict:
+    """Qué cambia esta instantánea respecto a la anterior publicada desde este equipo."""
+    antes = leer_json(PUBLICADO)
+    claves = parsear_dconf(dconf)
+    ids = sorted(ids_apps(man["apps"]))
+    escribir_json(PUBLICADO, {"archivos": {r: i["sha"] for r, i in man["archivos"].items()},
+                              "dconf": claves, "apps": ids,
+                              "programa": man["programa"], "grub": man.get("grub")})
+    if not antes:
+        return {"creado": man["creado"], "primera": True, "archivos": sorted(man["archivos"]),
+                "ajustes": [], "valores": {}, "apps_nuevas": ids, "apps_quitadas": [],
+                "programa": False, "grub": False}
+    arch_antes = antes.get("archivos", {})
+    archivos = sorted(r for r, i in man["archivos"].items() if arch_antes.get(r) != i["sha"])
+    archivos += sorted(f"{r} (eliminado)" for r in arch_antes if r not in man["archivos"])
+    dc_antes = antes.get("dconf", {})
+    ajustes = sorted(k for k in set(claves) | set(dc_antes) if claves.get(k) != dc_antes.get(k))
+    return {"creado": man["creado"], "primera": False, "archivos": archivos, "ajustes": ajustes,
+            "valores": valores_cambiados(ajustes, dc_antes, claves),
+            "apps_nuevas": sorted(set(ids) - set(antes.get("apps", []))),
+            "apps_quitadas": sorted(set(antes.get("apps", [])) - set(ids)),
+            "programa": antes.get("programa") != man["programa"],
+            "grub": antes.get("grub") != man.get("grub")}
 
 
 def total_cambios(c: dict | None) -> int:
@@ -1124,8 +1167,8 @@ def aplicar(cfg, *, forzar=False, simular=False) -> None:
         rol=cfg["rol"], ultima_sync=ahora(), resultado="ok",
         mensaje="al día" if not (pend["instalar"] or pend["fuentes"] or pend["quitar"]) else "apps pendientes",
         aplicado_hash=man["hash"], pendientes=pend,
-        cambios={"hash": man["hash"], "archivos": [], "ajustes": [], "programa": False,
-                 "extension_nueva": False},
+        cambios={"hash": man["hash"], "archivos": [], "ajustes": [], "valores": {},
+                 "programa": False, "extension_nueva": False},
         apps_aplicadas=sorted(ids_apps(man["apps"])),
         reinicio_sesion=ahora() if ext_nueva else est.get("reinicio_sesion"),
         ultimos_cambios={"archivos": len(cambiados), "dconf": len(ajustes),

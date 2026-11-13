@@ -6,3 +6,48 @@
     font-size: 0.9em;
     color: #9a9a9a;
 }
+
+.twinsync-dialogo {
+    width: 46em;
+}
+
+.twinsync-dialogo-titulo {
+    font-size: 1.3em;
+    font-weight: bold;
+    padding-bottom: 4px;
+}
+
+.twinsync-dialogo-subtitulo {
+    color: #9a9a9a;
+    padding-bottom: 12px;
+}
+
+.twinsync-lista {
+    max-height: 32em;
+    min-height: 6em;
+}
+
+.twinsync-lista-caja {
+    padding-right: 12px;
+}
+
+.twinsync-seccion {
+    font-weight: bold;
+    padding-top: 10px;
+    padding-bottom: 4px;
+}
+
+.twinsync-fila {
+    padding: 1px 0;
+}
+
+.twinsync-fila-hija {
+    padding-left: 16px;
+}
+
+.twinsync-valor {
+    color: #9a9a9a;
+    font-family: monospace;
+    font-size: 0.9em;
+    padding-bottom: 4px;
+}

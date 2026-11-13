@@ -1,9 +1,12 @@
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Pango from 'gi://Pango';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
@@ -39,30 +42,123 @@ const nombre = id => id.split(':').slice(1).join(':');
 
 const RAIZ_EXT = '.local/share/gnome-shell/extensions/';
 
-// Agrupa los cambios para que el menú sea legible: una extensión o una carpeta
-// profunda con cientos de archivos cuenta como una sola línea.
-function agruparCambios(c) {
-    const grupos = new Map();
-    const sumar = clave => grupos.set(clave, (grupos.get(clave) ?? 0) + 1);
-    for (const rel of c?.archivos ?? []) {
-        const partes = rel.split('/');
-        if (rel.startsWith(RAIZ_EXT))
-            sumar(`Extensión ${partes[4]}`);
-        else if (partes.length > 3)
-            sumar(`Archivos en ~/${partes.slice(0, 3).join('/')}`);
-        else
-            sumar(`Archivo ~/${rel}`);
-    }
-    for (const k of c?.ajustes ?? []) {
-        const seccion = k.slice(0, k.lastIndexOf('/')).replace(/^\/org\/gnome\//, '');
-        sumar(`Ajustes de ${seccion || '/'}`);
-    }
-    if (c?.programa)
-        sumar('Actualización de TwinSync');
-    return [...grupos.entries()].map(([texto, n]) => n > 1 ? `${texto} (${n})` : texto);
+// Grupo de cada archivo: una extensión o una carpeta profunda con cientos de
+// archivos se enseña como un solo bloque.
+function grupoArchivo(rel) {
+    const partes = rel.split('/');
+    if (rel.startsWith(RAIZ_EXT))
+        return `Extensión ${partes[4]}`;
+    if (partes.length > 3)
+        return `~/${partes.slice(0, 3).join('/')}`;
+    return 'Archivos sueltos';
 }
 
-const totalCambios = c => (c?.archivos?.length ?? 0) + (c?.ajustes?.length ?? 0) + (c?.programa ? 1 : 0);
+const MAX_POR_GRUPO = 15;
+
+// Secciones de la ventana de detalle: [{titulo, filas: [{texto, detalle, nivel}]}].
+function seccionesDeCambios(c, p, principal) {
+    const secciones = [];
+    const archivos = c?.archivos ?? [];
+    if (archivos.length) {
+        const grupos = new Map();
+        for (const rel of archivos) {
+            const g = grupoArchivo(rel);
+            if (!grupos.has(g))
+                grupos.set(g, []);
+            grupos.get(g).push(rel);
+        }
+        const filas = [];
+        for (const [g, lista] of grupos) {
+            filas.push({texto: lista.length > 1 ? `${g} (${lista.length})` : g, nivel: 0});
+            for (const rel of lista.slice(0, MAX_POR_GRUPO))
+                filas.push({texto: `~/${rel}`, nivel: 1});
+            if (lista.length > MAX_POR_GRUPO)
+                filas.push({texto: `… y ${lista.length - MAX_POR_GRUPO} más`, nivel: 1});
+        }
+        secciones.push({titulo: `Archivos (${archivos.length})`, filas});
+    }
+    const ajustes = c?.ajustes ?? [];
+    if (ajustes.length) {
+        const valores = c?.valores ?? {};
+        const filas = ajustes.map(k => {
+            const [antes, despues] = valores[k] ?? [];
+            const corto = k.replace(/^\/org\/gnome\//, '').replace(/^\/org\//, '');
+            let detalle = null;
+            if (antes !== undefined || despues !== undefined)
+                detalle = `${antes ?? '(sin valor)'}  →  ${despues ?? '(se quita)'}`;
+            return {texto: corto, detalle, nivel: 0};
+        });
+        secciones.push({titulo: `Ajustes de GNOME (${ajustes.length})`, filas});
+    }
+    if (c?.programa)
+        secciones.push({titulo: 'TwinSync', filas: [{texto: 'Nueva versión del programa y de esta extensión', nivel: 0}]});
+    if (c?.grub)
+        secciones.push({titulo: 'GRUB', filas: [{texto: 'Tema o ajustes del menú de arranque', nivel: 0}]});
+    const lista = (titulo, ids) => {
+        if (ids?.length)
+            secciones.push({titulo: `${titulo} (${ids.length})`, filas: ids.map(t => ({texto: t, nivel: 0}))});
+    };
+    if (principal) {
+        lista('Apps nuevas', c?.apps_nuevas);
+        lista('Apps desinstaladas', c?.apps_quitadas);
+    } else {
+        lista('Apps y repositorios por instalar', [...(p?.fuentes ?? []), ...(p?.instalar ?? [])]);
+        lista('Desinstaladas en el sobremesa', p?.quitar);
+        lista('.deb para instalar a mano', p?.sueltos);
+    }
+    return secciones;
+}
+
+function etiqueta(texto, clase) {
+    const l = new St.Label({text: texto, style_class: clase, x_expand: true});
+    l.clutter_text.line_wrap = true;
+    l.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+    l.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+    return l;
+}
+
+function abrirDialogo(titulo, subtitulo, secciones, botones) {
+    const dialogo = new ModalDialog.ModalDialog({styleClass: 'twinsync-dialogo', destroyOnClose: true});
+    const caja = dialogo.contentLayout;
+    caja.add_child(etiqueta(titulo, 'twinsync-dialogo-titulo'));
+    caja.add_child(etiqueta(subtitulo, 'twinsync-dialogo-subtitulo'));
+
+    const lista = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style_class: 'twinsync-lista-caja'});
+    if (!secciones.length)
+        lista.add_child(etiqueta('No hay cambios.', 'twinsync-fila'));
+    for (const sec of secciones) {
+        lista.add_child(etiqueta(sec.titulo, 'twinsync-seccion'));
+        for (const f of sec.filas) {
+            lista.add_child(etiqueta(f.texto, f.nivel ? 'twinsync-fila twinsync-fila-hija' : 'twinsync-fila'));
+            if (f.detalle)
+                lista.add_child(etiqueta(f.detalle, 'twinsync-fila twinsync-fila-hija twinsync-valor'));
+        }
+    }
+    const scroll = new St.ScrollView({
+        style_class: 'twinsync-lista',
+        hscrollbar_policy: St.PolicyType.NEVER,
+        vscrollbar_policy: St.PolicyType.AUTOMATIC,
+        overlay_scrollbars: false,
+        x_expand: true,
+        y_expand: true,
+    });
+    scroll.child = lista;
+    caja.add_child(scroll);
+
+    dialogo.setButtons(botones.map((b, i) => ({
+        label: b.label,
+        default: i === botones.length - 1,
+        key: i === 0 ? Clutter.KEY_Escape : undefined,
+        action: () => {
+            dialogo.close();
+            b.accion?.();
+        },
+    })));
+    dialogo.open();
+}
+
+const totalCambios = c => (c?.archivos?.length ?? 0) + (c?.ajustes?.length ?? 0) +
+    (c?.programa ? 1 : 0) + (c?.grub ? 1 : 0);
 
 class Indicador {
     constructor(ext) {
@@ -160,15 +256,20 @@ class Indicador {
         menu.addMenuItem(estado);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        if (cambios) {
-            const grupos = agruparCambios(e.cambios);
-            const sub = new PopupMenu.PopupSubMenuMenuItem(`Ver cambios (${cambios})`);
-            for (const g of grupos.slice(0, 25))
-                sub.menu.addMenuItem(new PopupMenu.PopupMenuItem(g, {reactive: false}));
-            if (grupos.length > 25)
-                sub.menu.addMenuItem(new PopupMenu.PopupMenuItem(`… y ${grupos.length - 25} grupos más`, {reactive: false}));
-            menu.addMenuItem(sub);
+        // Botón fijo: abre la ventana con el detalle de los cambios.
+        const apps = porInstalar.length + porQuitar.length;
+        const publicados = totalCambios(e.publicados) + (e.publicados?.apps_nuevas?.length ?? 0) +
+            (e.publicados?.apps_quitadas?.length ?? 0);
+        let textoVer;
+        if (secundario)
+            textoVer = cambios + apps ? `Ver cambios (${cambios + apps})` : 'Ver cambios · no hay ninguno';
+        else
+            textoVer = e.publicados ? `Ver lo último publicado (${publicados})` : 'Ver lo último publicado';
+        const ver = new PopupMenu.PopupMenuItem(textoVer);
+        ver.connect('activate', () => this._mostrarCambios());
+        menu.addMenuItem(ver);
 
+        if (cambios) {
             const aplicar = new PopupMenu.PopupMenuItem('Aplicar cambios');
             aplicar.label.add_style_class_name('gemelo-titulo');
             aplicar.setSensitive(!this._ocupado);
@@ -236,6 +337,38 @@ class Indicador {
             }
         });
         menu.addMenuItem(reg);
+    }
+
+    _mostrarCambios() {
+        this.boton.menu.close();
+        const e = this._estado;
+        const cerrar = {label: 'Cerrar'};
+        if (e.rol === 'secundario') {
+            const p = e.pendientes ?? {};
+            const n = totalCambios(e.cambios);
+            const botones = [cerrar];
+            if ((p.fuentes?.length ?? 0) + (p.instalar?.length ?? 0))
+                botones.push({label: 'Instalar apps', accion: () => this._lanzar(['instalar'], 'Instalando')});
+            if (n)
+                botones.push({label: 'Aplicar cambios', accion: () => this._lanzar(['aplicar'], 'Aplicando cambios')});
+            else
+                botones.push({label: 'Buscar cambios', accion: () => this._lanzar(['sincronizar'], 'Buscando cambios')});
+            const sub = n
+                ? `Captura del sobremesa ${hace(e.instantanea?.creado)}. Nada se aplica hasta que pulses «Aplicar cambios»; lo que se sobrescriba se guarda en ~/.local/state/gemelo/copias.`
+                : `Este equipo ya tiene la configuración de la captura ${hace(e.instantanea?.creado)}.`;
+            abrirDialogo('Cambios del sobremesa', sub, seccionesDeCambios(e.cambios, p, false), botones);
+        } else {
+            const pub = e.publicados;
+            let sub;
+            if (!pub)
+                sub = 'Aún no hay detalle: se verá a partir de la próxima publicación.';
+            else if (pub.primera)
+                sub = `Primera publicación (${hace(pub.creado)}): incluye toda la configuración.`;
+            else
+                sub = `Lo que cambió en la última publicación (${hace(pub.creado)}) respecto a la anterior.`;
+            abrirDialogo('Último envío al portátil', sub, seccionesDeCambios(pub, null, true),
+                [cerrar, {label: 'Publicar ahora', accion: () => this._lanzar(['sincronizar'], 'Publicando')}]);
+        }
     }
 
     _lanzar(args, texto) {
