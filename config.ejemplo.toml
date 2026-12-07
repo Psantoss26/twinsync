@@ -6,7 +6,7 @@
 rol = "principal"
 
 [nas]
-host = "nas"                          # host SSH (en el portátil, el nombre Tailscale: nas-remoto)
+host = "nas"                          # host SSH (en el portátil, el nombre Tailscale del NAS, p. ej. nas-remoto)
 ruta = "/volume4/PC-Linux/gemelo"
 
 [apps]

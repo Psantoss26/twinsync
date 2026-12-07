@@ -81,3 +81,7 @@ excluir_extra = [".config/autostart/sunshine.desktop"]
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+## License
+
+[MIT](LICENSE)
